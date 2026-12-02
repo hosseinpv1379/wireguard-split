@@ -1,18 +1,22 @@
 <script>
 import {fetchPost} from "@/utilities/fetch.js";
 import {DashboardConfigurationStore} from "@/stores/DashboardConfigurationStore.js";
+import PeerPolicyFields from "./peerPolicyFields.vue";
+import {policyDraft, policyPayload} from "@/utilities/peerPolicy.js";
 import LocaleText from "@/components/text/localeText.vue";
 
 export default {
 	name: "peerSettings",
-	components: {LocaleText},
+	components: {LocaleText, PeerPolicyFields},
 	props: {
 		selectedPeer: Object
 	},
 	data(){
 		return {
 			data: undefined,
-			dataChanged: false,
+			originalData: "",
+			policy: policyDraft(),
+			originalPolicy: policyDraft(),
 			showKey: false,
 			saving: false
 		}
@@ -21,19 +25,39 @@ export default {
 		const dashboardConfigurationStore = DashboardConfigurationStore();
 		return {dashboardConfigurationStore}
 	},
+	computed: {
+		detailsChanged() { return JSON.stringify(this.data) !== this.originalData; },
+		quotaChanged() {
+			return this.policy.invalidAmount || this.policy.amount !== this.originalPolicy.amount || this.policy.unit !== this.originalPolicy.unit;
+		},
+		expiryChanged() { return this.policy.expiry !== this.originalPolicy.expiry; },
+		dataChanged() { return this.detailsChanged || this.quotaChanged || this.expiryChanged; }
+	},
 	methods: {
 		reset(){
 			if (this.selectedPeer){
 				this.data = JSON.parse(JSON.stringify(this.selectedPeer))
-				this.dataChanged = false;
+				this.originalData = JSON.stringify(this.data);
+				this.originalPolicy = policyDraft(this.selectedPeer.policy);
+				this.policy = {...this.originalPolicy};
 			}
 		},
 		savePeer(){
+			let values;
+			try {
+				values = policyPayload(this.policy, {quota: this.quotaChanged, expiry: this.expiryChanged});
+			} catch (error) {
+				this.dashboardConfigurationStore.newMessage("Server", error.message, "danger");
+				return;
+			}
+			const body = this.detailsChanged ? {...this.data} : {id: this.data.id};
+			if (Object.keys(values).length) body.peer_policy = values;
 			this.saving = true;
-			fetchPost(`/api/updatePeerSettings/${this.$route.params.id}`, this.data, (res) => {
+			fetchPost(`/api/updatePeerSettings/${this.$route.params.id}`, body, (res) => {
 				this.saving = false;
 				if (res.status){
 					this.dashboardConfigurationStore.newMessage("Server", "Peer saved", "success")
+					this.$emit("close")
 				}else{
 					this.dashboardConfigurationStore.newMessage("Server", res.message, "danger")
 				}
@@ -49,6 +73,7 @@ export default {
 				this.saving = false;
 				if (res.status){
 					this.dashboardConfigurationStore.newMessage("Server", "Peer data usage reset successfully", "success")
+					this.$emit("close")
 				}else{
 					this.dashboardConfigurationStore.newMessage("Server", res.message, "danger")
 				}
@@ -58,13 +83,6 @@ export default {
 	},
 	beforeMount() {
 		this.reset();
-	},
-	mounted() {
-		this.$el.querySelectorAll("input").forEach(x => {
-			x.addEventListener("change", () => {
-				this.dataChanged = true;
-			});
-		})
 	}
 }
 </script>
@@ -88,6 +106,7 @@ export default {
 								</small>
 								<small class="ms-auto"><samp>{{this.data.id}}</samp></small>
 							</div>
+							<fieldset v-if="!this.data.restricted" class="d-flex flex-column gap-2">
 							<div>
 								<label for="peer_name_textbox" class="form-label">
 									<small class="text-muted">
@@ -213,6 +232,8 @@ export default {
 									</div>
 								</div>
 							</div>
+							</fieldset>
+							<PeerPolicyFields v-model="this.policy" :disabled="this.saving" />
 							<div class="d-flex align-items-center gap-2">
 								<button class="btn bg-secondary-subtle border-secondary-subtle text-secondary-emphasis rounded-3 shadow ms-auto px-3 py-2"
 								        @click="this.reset()"
@@ -232,7 +253,8 @@ export default {
 							<hr>
 							<div class="d-flex gap-2 align-items-center">
 								<strong>
-									<LocaleText t="Reset Data Usage"></LocaleText>
+									<span v-if="this.data.policy">Reset quota usage</span>
+									<LocaleText v-else t="Reset Data Usage"></LocaleText>
 								</strong>
 								<div class="d-flex gap-2 ms-auto">
 									<button class="btn bg-primary-subtle text-primary-emphasis rounded-3 flex-grow-1 shadow-sm"

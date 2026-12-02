@@ -6,6 +6,7 @@ import sqlalchemy
 from .DatabaseConnection import ConnectionString
 from .PeerJob import PeerJob
 from .PeerJobLogger import PeerJobLogger
+from .PeerAccess import change_peer_access, peer_access_locked
 import sqlalchemy as db
 from datetime import datetime
 from flask import current_app
@@ -13,6 +14,7 @@ from flask import current_app
 class PeerJobs:
     def __init__(self, DashboardConfig, WireguardConfigurations, AllPeerShareLinks):
         self.Jobs: list[PeerJob] = []
+        self.peerPolicies = None
         self.engine = db.create_engine(ConnectionString('wgdashboard_job'))
         self.metadata = db.MetaData()
         self.peerJobTable = db.Table('PeerJobs', self.metadata,
@@ -144,6 +146,7 @@ class PeerJobs:
         return self.JobLogger.getLogs(configurationName)
 
 
+    @peer_access_locked
     def runJob(self):
         self.cleanJob()
         needToDelete = []
@@ -164,13 +167,19 @@ class PeerJobs:
                     if runAction:
                         s = False
                         if job.Action == "restrict":
-                            s, msg = c.restrictPeers([fp.id])
+                            if self.peerPolicies is not None:
+                                s, msg = self.peerPolicies.restrict(c, [fp.id])
+                            else:
+                                s, msg = c.restrictPeers([fp.id])
                         elif job.Action == "delete":
                             s, msg = c.deletePeers([fp.id], self, self.AllPeerShareLinks)
                         elif job.Action == "reset_total_data_usage":
-                            s = fp.resetDataUsage("total")
-                            c.restrictPeers([fp.id])
-                            c.allowAccessPeers([fp.id])
+                            if self.peerPolicies is not None and self.peerPolicies.accounts_for(c.Name, fp.id):
+                                s = self.peerPolicies.reset(c, fp.id, "total")
+                            elif fp.resetDataUsage("total"):
+                                blocks = change_peer_access(c, [fp.id], allow=False)
+                                change_peer_access(c, [fp.id], allow=True, saved_blocks=blocks)
+                                s = True
                         if s is True:
                             self.JobLogger.log(job.JobID, s,
                                           f"Peer {fp.id} from {c.Name} is successfully {job.Action}ed."

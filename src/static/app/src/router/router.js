@@ -106,6 +106,14 @@ const router = createRouter({
 				}
 			},
 			{
+				name: "Gaming Guide",
+				path: 'gaming_guide',
+				component: () => import('@/views/gamingGuide.vue'),
+				meta: {
+					title: "Gaming Guide"
+				}
+			},
+			{
 				name: "Split Tunnel Rules",
 				path: 'split_tunnel_rules',
 				component: () => import('@/views/splitTunnelRules.vue'),

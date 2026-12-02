@@ -28,6 +28,24 @@ const wireguardConfigurationStore = WireguardConfigurationsStore()
 const route = useRoute()
 const configurationInfo = ref({})
 const configurationPeers = ref([])
+const policyFilter = ref("")
+const policyFilters = [
+	{key: "expiring", label: "Expiring in 3 days"},
+	{key: "quota-near", label: "Quota > 90%"},
+	{key: "quota", label: "Disabled by quota"},
+	{key: "expired", label: "Expired"}
+]
+
+function matchesPolicy(peer, now) {
+	const policy = peer.policy;
+	switch (policyFilter.value) {
+		case "expiring": return policy?.expires_at > now && policy.expires_at <= now + 3 * 86400;
+		case "quota-near": return policy?.quota_bytes && policy.used_bytes > 0.9 * policy.quota_bytes;
+		case "quota": return policy?.disabled_reason === "quota";
+		case "expired": return policy?.expires_at && policy.expires_at <= now;
+		default: return true;
+	}
+}
 const configurationToggling = ref(false)
 const configurationModalSelectedPeer = ref({})
 const configurationModals = ref({
@@ -92,9 +110,11 @@ const fetchPeerList = async () => {
 			
 			configurationPeers.value.forEach(p => {
 				p.restricted = false
+				p.policy = res.data.peerPolicies?.[p.id]
 			})
 			res.data.configurationRestrictedPeers.forEach(x => {
 				x.restricted = true;
+				x.policy = res.data.peerPolicies?.[x.id];
 				configurationPeers.value.push(x)
 			})
 		}
@@ -178,8 +198,10 @@ const firstAllowedIPCount = (allowed_ip) => {
 }
 
 const searchPeers = computed(() => {
+	const now = Date.now() / 1000;
+	const peers = configurationPeers.value.filter(peer => matchesPolicy(peer, now));
 	const result = wireguardConfigurationStore.searchString ?
-		configurationPeers.value.filter(x => {
+		peers.filter(x => {
 			return (x.name.includes(wireguardConfigurationStore.searchString) ||
 				x.id.includes(wireguardConfigurationStore.searchString) ||
 				x.allowed_ip.includes(wireguardConfigurationStore.searchString))
@@ -187,7 +209,7 @@ const searchPeers = computed(() => {
 				&& (
 					wireguardConfigurationStore.Filter.ShowAllPeersWhenHiddenTags || (!wireguardConfigurationStore.Filter.ShowAllPeersWhenHiddenTags && taggedPeers.value.includes(x.id))
 				)
-		}) : configurationPeers.value.filter(x => !hiddenPeers.value.includes(x.id) && (
+		}) : peers.filter(x => !hiddenPeers.value.includes(x.id) && (
 			wireguardConfigurationStore.Filter.ShowAllPeersWhenHiddenTags || (!wireguardConfigurationStore.Filter.ShowAllPeersWhenHiddenTags && taggedPeers.value.includes(x.id))
 		));
 
@@ -409,6 +431,13 @@ watch(() => route.query.id, (newValue) => {
 			@deleteConfiguration="configurationModals.deleteConfiguration.modalOpen = true"
 			:configuration="configurationInfo">
 		</PeerSearch>
+		<div class="d-flex flex-wrap gap-2 mb-3" aria-label="Peer policy filters">
+			<button v-for="filter in policyFilters" :key="filter.key" type="button"
+				class="btn btn-sm rounded-pill" :class="policyFilter === filter.key ? 'btn-primary' : 'btn-outline-secondary'"
+				:aria-pressed="policyFilter === filter.key" @click="policyFilter = policyFilter === filter.key ? '' : filter.key">
+				{{ filter.label }}
+			</button>
+		</div>
 		<TransitionGroup name="peerList" tag="div" class="row gx-2 gy-2 z-0 position-relative">
 			<div class="col-12"
 			     :class="{'col-lg-6 col-xl-4': dashboardStore.Configuration.Server.dashboard_peer_list_display === 'grid'}"

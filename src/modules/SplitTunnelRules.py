@@ -225,7 +225,7 @@ class SplitTunnelRules:
         return {version: tuple(ipaddress.collapse_addresses(family_networks(protected, version)))
                 for version in (4, 6)}
 
-    def network_state(self, targets):
+    def network_state(self, targets, protect=True):
         addresses = ip_json("address", "show")
         links = {item["ifname"]: item for item in addresses}
         devices, allowed, endpoints = {}, defaultdict(list), {}
@@ -276,13 +276,14 @@ class SplitTunnelRules:
             live = links.get(name, {})
             info["up"] = name in devices and "UP" in live.get("flags", []) and "master" not in live
             info["mtu"] = live.get("mtu", 0)
-            info["families"] = {4 if address["family"] == "inet" else 6
-                                for address in live.get("addr_info", [])
-                                if address["family"] in ("inet", "inet6") and address["scope"] in (0, "0", "global")
-                                and not (address.get("tentative") or address.get("dadfailed"))}
+            addresses_on_link = [address for address in live.get("addr_info", [])
+                                 if address["family"] in ("inet", "inet6") and address["scope"] in (0, "0", "global")
+                                 and not (address.get("tentative") or address.get("dadfailed"))]
+            info["families"] = {4 if address["family"] == "inet" else 6 for address in addresses_on_link}
+            info["local_addresses"] = [str(ipaddress.ip_address(address["local"])) for address in addresses_on_link]
             if name in targets:
                 info["reachable"] = {version: usable_networks(routes[name], version) for version in (4, 6)}
-        return interfaces, allowed, self.protected(addresses, endpoints)
+        return interfaces, allowed, self.protected(addresses, endpoints) if protect else None
 
     def validate(self, data, interfaces):
         ingress, target = data.get("ingress"), data.get("target")

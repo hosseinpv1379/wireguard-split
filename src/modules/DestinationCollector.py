@@ -20,9 +20,9 @@ from shutil import which
 
 import sqlalchemy as db
 
-from .DestinationStore import BATCH_SIZE, COUNTERS, DestinationStore, row_key
+from .DestinationStore import BATCH_SIZE, COUNTERS, DestinationStore, address_allowed, row_key
+from .GamingSessions import GamingSessions, now_ms
 from .SplitTunnelRouting import MARK_PREFIX, MARK_PREFIX_MASK, MASK, RoutingError, SplitTunnelRouting, mark, run
-from .SplitTunnelRules import overlapping
 
 
 LABEL_START = 96
@@ -42,14 +42,6 @@ def lower_priority():
 
 def label_bits(value):
     return "(" + " | ".join(str(bit + LABEL_START) for bit in range(32) if value & (1 << bit)) + ")"
-
-
-def address_allowed(address, protected):
-    if not address.is_global or address.is_multicast or address.is_reserved:
-        return False
-    if address.version == 6 and address.is_site_local:
-        return False
-    return not overlapping(ipaddress.ip_network(address), protected[address.version])
 
 
 class CollectorFirewall(SplitTunnelRouting):
@@ -116,30 +108,47 @@ class DestinationEnrichment:
         self.lock = threading.Lock()
         self.generation = 0
 
-    def annotate(self, rows):
+    def annotate(self, rows, ptr=True, geo=True):
         with self.lock:
             for row in rows:
                 address = row["destination"]
-                if "/" in address:
+                if "/" in address or not address or row.get("domain"):
                     continue
-                expires, info = self.cache.get(address, (0, {}))
-                if expires > time.monotonic():
-                    row.update(info)
-                elif address not in self.pending:
-                    try:
-                        self.requests.put_nowait((self.generation, address))
-                    except queue.Full:
-                        break
-                    self.pending.add(address)
+                kinds = []
+                if ptr and not row.get("domainKnown"):
+                    kinds.append("ptr")
+                if geo:
+                    kinds.append("geo")
+                for kind in kinds:
+                    key = (address, kind)
+                    expires, info = self.cache.get(key, (0, {}))
+                    if expires > time.monotonic():
+                        row.update(info)
+                    elif key not in self.pending:
+                        try:
+                            self.requests.put_nowait((self.generation, key))
+                        except queue.Full:
+                            return
+                        self.pending.add(key)
+
+    def hostnames(self):
+        now = time.monotonic()
+        with self.lock:
+            return {address: info["hostname"] for (address, kind), (expires, info) in self.cache.items()
+                    if kind == "ptr" and expires > now and info.get("hostname")}
 
     @staticmethod
-    def resolve(address):
+    def resolve(address, kind):
+        if kind == "ptr":
+            import dns.resolver
+            from .DestinationDomains import domain_name
+
+            resolver = dns.resolver.Resolver()
+            answers = resolver.resolve_address(address, lifetime=2)
+            name = domain_name(answers[0].target.to_text())
+            return {"hostname": name} if name else {}
+
         result = {}
-        if which("getent"):
-            response = subprocess.run(["getent", "hosts", address], capture_output=True, text=True, timeout=2)
-            fields = response.stdout.split()
-            if response.returncode == 0 and len(fields) > 1:
-                result["hostname"] = fields[1]
         helper = which("mmdblookup")
         if helper:
             for path, key, fields in (
@@ -155,20 +164,28 @@ class DestinationEnrichment:
         return result
 
     def background(self):
+        import dns.exception
         lower_priority()
+        next_ptr = 0
         while True:
-            generation, address = self.requests.get()
+            generation, key = self.requests.get()
+            if key[1] == "ptr":
+                time.sleep(max(0, next_ptr - time.monotonic()))
+                next_ptr = time.monotonic() + 0.5
+            with self.lock:
+                if generation != self.generation:
+                    continue
             try:
-                info = self.resolve(address)
-            except (OSError, subprocess.SubprocessError):
+                info = self.resolve(*key)
+            except (OSError, ValueError, dns.exception.DNSException, subprocess.SubprocessError):
                 info = {}
             with self.lock:
                 if generation != self.generation:
                     continue
-                if len(self.cache) >= 2048:
+                if len(self.cache) >= 4096:
                     self.cache.pop(next(iter(self.cache)))
-                self.cache[address] = (time.monotonic() + (3600 if info else 300), info)
-                self.pending.remove(address)
+                self.cache[key] = (time.monotonic() + (3600 if info else 300), info)
+                self.pending.remove(key)
 
     def clear(self):
         with self.lock:
@@ -185,13 +202,18 @@ class DestinationEnrichment:
 class DestinationCollector:
     def __init__(self, split):
         self.store = DestinationStore(split)
+        self.gaming = GamingSessions(self.store)
         self.split = split
         self.firewall = CollectorFirewall(Path("db/wgdcollect"))
         self.enrichment = DestinationEnrichment()
+        from .DestinationDNS import DestinationDNS
+        self.dns = DestinationDNS(split, self.store)
         self.runtime = {"running": False, "lastFlush": None, "accounting": False, "error": None,
-                        "warning": None, "lostEvents": 0, "expiredAttribution": 0}
+                        "warning": None, "lostEvents": 0, "expiredAttribution": 0, "gamingReady": None}
         self.batch = {}
         self.batch_id = None
+        self.session_batch = []
+        self.session_batch_id = None
         self.active = {}
         self.generation = None
         self.last_loss_log = None
@@ -205,12 +227,13 @@ class DestinationCollector:
         known = {(client["ingress"], client["peer"]) for client in clients}
         clients.extend({"ingress": ingress, "peer": peer, "name": f"Unavailable peer ({peer})"}
                        for ingress, peer in settings["excluded"] if (ingress, peer) not in known)
-        return {"settings": settings, "clients": clients,
+        return {"settings": settings, "clients": clients, "dns": self.dns.status(),
                 **self.runtime, **self.store.info()}
 
     def start(self):
         threading.Thread(target=self.background, name="destination-collector", daemon=True).start()
         threading.Thread(target=self.enrichment.background, name="destination-enrichment", daemon=True).start()
+        self.dns.start()
 
     def background(self):
         try:
@@ -231,7 +254,7 @@ class DestinationCollector:
                 changed = self.runtime["error"] != str(error)
                 if changed:
                     LOGGER.exception("Destination collector will retry")
-                self.runtime.update(running=False, error=str(error))
+                self.runtime.update(running=False, error=str(error), gamingReady=None)
                 try:
                     self.firewall.update({}, {})
                 except Exception:
@@ -304,7 +327,7 @@ class DestinationCollector:
             messages.append("The kernel reported conntrack drops. Traffic totals may be incomplete.")
         return " ".join(messages)
 
-    def inventory(self, settings):
+    def inventory(self, settings, capture=None):
         with self.split.engine.connect() as connection:
             slots = {name: slot for slot, name in connection.execute(self.split.targets.select())}
             paths = defaultdict(dict)
@@ -319,7 +342,8 @@ class DestinationCollector:
         for ingress, info in interfaces.items():
             if info["managed"] and info["up"]:
                 for peer, data in info["peers"].items():
-                    if (ingress, peer) not in excluded:
+                    in_capture = capture and (ingress, peer) == (capture["ingress"], capture["peer"])
+                    if (ingress, peer) not in excluded and (settings["enabled"] or in_capture):
                         for address in data["addresses"]:
                             clients[ingress][address] = peer
         try:
@@ -334,12 +358,19 @@ class DestinationCollector:
         labels, protected = {}, {}
         accounting_notice = ""
         interval = 0
+        capture = None
         try:
             while True:
                 now = time.monotonic()
                 if now >= next_config:
                     next_config = now + 2
                     settings = self.store.settings()
+                    new_capture = self.gaming.active()
+                    if new_capture != capture:
+                        self.flush(cleanup=False)
+                        capture = new_capture
+                        self.runtime["gamingReady"] = None
+                        next_inventory = 0
                     if interval != settings["flushSeconds"]:
                         interval = settings["flushSeconds"]
                         next_flush = now + interval
@@ -352,12 +383,14 @@ class DestinationCollector:
                             stream.close()
                             stream = None
                         labels = {}
+                        self.runtime["gamingReady"] = None
                         next_inventory = 0
                     if settings["enabled"] and settings["expires"] and settings["expires"] <= time.time():
                         self.flush(cleanup=True, expired=True)
                         self.store.expire(self.generation)
+                        next_config = 0
                         continue
-                    if not settings["enabled"]:
+                    if not settings["enabled"] and not capture:
                         if stream is not None:
                             stream.close()
                             stream = None
@@ -365,9 +398,9 @@ class DestinationCollector:
                             if which("nft"):
                                 self.firewall.update({}, {})
                             next_inventory = now + 10
-                        self.runtime.update(running=False, accounting=False, error=None, warning=None)
+                        self.runtime.update(running=False, accounting=False, error=None, warning=None, gamingReady=None)
                     elif stream is None:
-                        if self.batch_id is not None:
+                        if self.batch_id is not None or self.session_batch_id is not None:
                             self.flush(cleanup=True)
                         events = NETFILTER_SYSCTL / "nf_conntrack_events"
                         if events.is_file() and events.read_text().strip() == "0":
@@ -379,19 +412,23 @@ class DestinationCollector:
 
                 if stream is None:
                     if now >= next_cleanup:
-                        self.store.flush(self.generation, [])
+                        self.flush(cleanup=True)
                         next_cleanup = now + 60
                     time.sleep(1)
                     continue
 
                 if now >= next_inventory:
-                    labels, protected = self.inventory(settings)
+                    labels, protected = self.inventory(settings, capture) if capture else self.inventory(settings)
+                    ready = capture and any(
+                        ingress == capture["ingress"] and capture["peer"] in peers.values()
+                        for ingress, peers, _ in labels.values())
                     warning = " ".join(filter(None, (accounting_notice, self.table_warning(),
                         "" if labels else "Waiting for active WireGuard peers with individual tunnel IPs.")))
-                    self.runtime.update(running=True, error=None, warning=warning or None)
+                    self.runtime.update(running=True, error=None, warning=warning or None,
+                                        gamingReady=capture["id"] if ready else None)
                     next_inventory = now + 5
 
-                if now >= next_flush or len(self.batch) >= BATCH_SIZE:
+                if now >= next_flush or max(len(self.batch), len(self.session_batch)) >= BATCH_SIZE:
                     self.flush(cleanup=True)
                     next_flush = now + settings["flushSeconds"]
 
@@ -401,10 +438,11 @@ class DestinationCollector:
                         self.report_loss()
                     elif sender[0] == 0:
                         for event in decoder.parse(data):
-                            if len(self.batch) >= BATCH_SIZE:
+                            if max(len(self.batch), len(self.session_batch)) >= BATCH_SIZE:
                                 self.flush(cleanup=True)
-                            if not settings["expires"] or time.time() < settings["expires"]:
-                                self.record(event, labels, protected)
+                            general = settings["enabled"] and (
+                                not settings["expires"] or time.time() < settings["expires"])
+                            self.record(event, labels, protected, general=general, capture=capture)
                 except socket.timeout:
                     pass
                 except OSError as error:
@@ -422,7 +460,7 @@ class DestinationCollector:
             LOGGER.warning("Conntrack event buffer overflow, destination totals may be incomplete")
             self.last_loss_log = now
 
-    def record(self, event, labels, protected):
+    def record(self, event, labels, protected, general=True, capture=None):
         event_type = event["header"]["type"]
         context = None
         if event_type == NEW_TYPE:
@@ -451,38 +489,50 @@ class DestinationCollector:
                        transport.get_attr("CTA_PROTO_ICMP_ID" if proto_number == 1 else "CTA_PROTO_ICMPV6_ID"))
         flow = (event.get_attr("CTA_ID"), event.get_attr("CTA_ZONE") or 0, source, address,
                 proto_number, source_port, port)
-        now = int(time.time())
+        seen_ms = now_ms()
+        now = seen_ms // 1000
+        counters = dict.fromkeys(COUNTERS, 0)
         if event_type == NEW_TYPE:
             ingress, peers, path = context
             peer = peers.get(source)
             if not peer or flow in self.active or not address_allowed(ipaddress.ip_address(address), protected):
                 return
+            capture_id = None
+            if (capture and (ingress, peer) == (capture["ingress"], capture["peer"])
+                    and capture["started_at"] <= seen_ms < capture["deadline"]):
+                capture_id = capture["id"]
+            if not general and not capture_id:
+                return
             key = row_key(ingress, peer, address, protocol, port)
             first_seen = now
-            # Some kernels omit CTA_LABELS on DESTROY. Keep only the bounded
-            # correlation state needed to attribute their final counters.
+            counters["connections"] = 1
+            # The bounded correlation covers kernels that omit labels on DESTROY.
             if self.runtime["accounting"]:
                 if len(self.active) >= MAX_ACTIVE:
                     self.active.pop(next(iter(self.active)))
                     self.runtime["expiredAttribution"] += 1
-                self.active[flow] = (key, ingress, peer, path, first_seen)
+                self.active[flow] = (key, ingress, peer, path, first_seen, general, capture_id)
         else:
             attribution = self.active.pop(flow, None)
             if attribution is None or not address_allowed(ipaddress.ip_address(address), protected):
                 return
-            key, ingress, peer, path, first_seen = attribution
-        row = self.batch.setdefault(key, {"key": key, "ingress": ingress, "peer": peer, "source": source,
-                                         "destination": address, "protocol": protocol, "port": port,
-                                         "first_seen": first_seen, **dict.fromkeys(COUNTERS, 0)})
-        row.update(source=source, path=path, last_seen=now)
-        if event_type == NEW_TYPE:
-            row["connections"] += 1
-        else:
+            key, ingress, peer, path, first_seen, entered_general, capture_id = attribution
+            general = general and entered_general
             for direction, label in (("up", "ORIG"), ("down", "REPLY")):
-                counters = event.get_attr(f"CTA_COUNTERS_{label}")
-                if counters is not None:
-                    row[f"bytes_{direction}"] += counters.get_attr("CTA_COUNTERS_BYTES") or 0
-                    row[f"packets_{direction}"] += counters.get_attr("CTA_COUNTERS_PACKETS") or 0
+                values = event.get_attr(f"CTA_COUNTERS_{label}")
+                if values is not None:
+                    counters[f"bytes_{direction}"] = values.get_attr("CTA_COUNTERS_BYTES") or 0
+                    counters[f"packets_{direction}"] = values.get_attr("CTA_COUNTERS_PACKETS") or 0
+        values = {"key": key, "ingress": ingress, "peer": peer, "source": source, "destination": address,
+                  "protocol": protocol, "port": port, "first_seen": first_seen, "path": path, "last_seen": now}
+        if capture_id and capture and capture_id == capture["id"]:
+            self.session_batch.append((capture_id, seen_ms, {**values, **counters}))
+        if general:
+            row = self.batch.setdefault(key, {**values, **dict.fromkeys(COUNTERS, 0)})
+            row.update(source=source, path=path, last_seen=now)
+            row["first_seen"] = min(row["first_seen"], first_seen)
+            for name in COUNTERS:
+                row[name] += counters[name]
 
     def flush(self, cleanup, expired=False):
         if self.batch and self.batch_id is None:
@@ -492,6 +542,11 @@ class DestinationCollector:
             self.runtime["lastFlush"] = int(time.time())
         self.batch.clear()
         self.batch_id = None
+        if self.session_batch and self.session_batch_id is None:
+            self.session_batch_id = str(uuid.uuid4())
+        self.gaming.flush(self.session_batch, self.session_batch_id, cleanup)
+        self.session_batch.clear()
+        self.session_batch_id = None
 
 
 def migrate_down():

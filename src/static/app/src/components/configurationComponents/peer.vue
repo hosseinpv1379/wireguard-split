@@ -6,13 +6,14 @@ import PeerSettingsDropdown from "@/components/configurationComponents/peerSetti
 import LocaleText from "@/components/text/localeText.vue";
 import {DashboardConfigurationStore} from "@/stores/DashboardConfigurationStore.js";
 import {GetLocale} from "@/utilities/locale.js";
+import PeerPolicyStatus from "./peerPolicyStatus.vue";
 import PeerTagBadge from "@/components/configurationComponents/peerTagBadge.vue";
 
 export default {
 	name: "peer",
 	methods: {GetLocale},
 	components: {
-		PeerTagBadge, LocaleText, PeerSettingsDropdown
+		PeerPolicyStatus, PeerTagBadge, LocaleText, PeerSettingsDropdown
 	},
 	props: {
 		Peer: Object, ConfigurationInfo: Object, order: Number, searchPeersLength: Number
@@ -80,6 +81,7 @@ export default {
 			</div>
 		</div>
 		<div class="card-body pt-1" style="font-size: 0.9rem">
+			<PeerPolicyStatus :policy="Peer.policy" />
 			<h6>
 				{{Peer.name ? Peer.name : GetLocale('Untitled Peer')}}
 			</h6>

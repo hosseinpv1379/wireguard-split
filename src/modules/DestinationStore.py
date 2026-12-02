@@ -5,7 +5,7 @@ import ipaddress
 import json
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 import sqlalchemy as db
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -18,6 +18,14 @@ DEFAULTS = {"enabled": False, "hours": 0, "flushSeconds": 30, "retentionDays": 7
 COUNTERS = ("connections", "bytes_up", "bytes_down", "packets_up", "packets_down")
 PROTOCOLS = ("tcp", "udp", "icmp")
 BATCH_SIZE = 2048
+
+
+def address_allowed(address, protected):
+    if not address.is_global or address.is_multicast or address.is_reserved:
+        return False
+    if address.version == 6 and address.is_site_local:
+        return False
+    return not overlapping(ipaddress.ip_network(address), protected[address.version])
 
 
 def integer(value, low, high, label):
@@ -91,7 +99,7 @@ class DestinationStore:
                 for name, config in self.split.configurations.copy().items()
                 for peer in config.Peers]
 
-    def configure(self, options):
+    def configure(self, options, gaming=None):
         if not isinstance(options, dict) or set(options) != DEFAULTS.keys():
             raise RuleError("Provide the collector settings.")
         if type(options["enabled"]) is not bool or type(options["enrich"]) is not bool:
@@ -124,6 +132,8 @@ class DestinationStore:
             connection.execute(self.control.update().where(self.control.c.id == 1).
                                values(options={**options, "_lastBatch": previous.get("_lastBatch")},
                                       expires=expires, generation=generation))
+            if gaming is not None:
+                gaming.end_excluded(connection, set(options["excluded"]))
 
     def expire(self, generation):
         with self.engine.begin() as connection:
@@ -134,15 +144,18 @@ class DestinationStore:
                 connection.execute(self.control.update().where(self.control.c.id == 1).values(
                     options={**values, "enabled": False}, expires=0, generation=str(uuid.uuid4())))
 
-    def delete_all(self):
+    def delete_all(self, gaming=None):
         with self.engine.begin() as connection:
             self.locked_settings(connection)
             connection.execute(self.control.update().where(self.control.c.id == 1).
                                values(generation=str(uuid.uuid4())))
             connection.execute(self.entries.delete())
+            if gaming is not None:
+                gaming.clear(connection)
 
-    def upsert(self, connection, rows):
-        table = self.entries
+    def upsert(self, connection, rows, table=None):
+        if table is None:
+            table = self.entries
         backend = connection.dialect.name
         if backend == "mysql":
             insert = mysql.insert(table)
@@ -208,13 +221,17 @@ class DestinationStore:
         return {"rows": count, "sizeBytes": size if size is not None else count * 500,
                 "sizeEstimated": size is None, "observedPaths": observed_paths}
 
-    def results(self, filters):
+    def results(self, filters, domains=None, hostnames=None, allow_cached_ptr=False, gaming=None, session=None):
         if not isinstance(filters, dict):
             raise RuleError("Provide a filter object.")
         group = filters.get("group", "ip")
         sort = filters.get("sort", "traffic")
         protocol = filters.get("protocol", "")
-        if group not in ("ip", "24", "16") or sort not in ("traffic", "connections", "last_seen"):
+        search = filters.get("domain", "")
+        if not isinstance(search, str) or len(search) > 253:
+            raise RuleError("Invalid domain filter.")
+        search = search.strip().rstrip(".").lower()
+        if group not in ("ip", "24", "16", "domain") or sort not in ("traffic", "connections", "last_seen"):
             raise RuleError("Invalid grouping or sorting.")
         if protocol not in ("", *PROTOCOLS):
             raise RuleError("Invalid protocol.")
@@ -224,8 +241,10 @@ class DestinationStore:
         uncovered = filters.get("uncovered", False)
         if type(uncovered) is not bool:
             raise RuleError("Invalid uncovered filter.")
-        table = self.entries
+        table = gaming.destinations if session else self.entries
         query = table.select()
+        if session:
+            query = query.where(table.c.session_id == session["id"])
         if protocol:
             query = query.where(table.c.protocol == protocol)
         path = filters.get("path")
@@ -255,14 +274,17 @@ class DestinationStore:
             query = query.where(table.c.last_seen >= start)
         if end:
             query = query.where(table.c.last_seen <= end)
-        client = filters.get("client")
+        client = [session["ingress"], session["peer"]] if session else filters.get("client")
         if client:
             if not isinstance(client, list) or len(client) != 2 or any(not isinstance(item, str) or len(item) > 64 for item in client):
                 raise RuleError("Invalid client filter.")
             query = query.where(table.c.ingress == client[0], table.c.peer == client[1])
 
         groups = {}
+        hostnames = hostnames or {}
         with self.engine.connect() as connection:
+            index, known_ips, logging_enabled = domains.index(connection, client, search) if domains else ({}, set(), False)
+            ptr_enabled = (logging_enabled or allow_cached_ptr) and group != "domain"
             rule_index = self.coverage(connection) if uncovered else {}
             for row in connection.execute(query).mappings():
                 address = ipaddress.ip_address(row["destination"])
@@ -273,27 +295,58 @@ class DestinationStore:
                            for networks in rule_index.get((row["ingress"], peer, net.version), ())):
                         continue
                 target = str(address)
-                if group != "ip" and address.version == 4:
-                    target = str(ipaddress.ip_network((address, int(group)), strict=False))
-                key = (target, row["protocol"], row["port"])
-                if key not in groups:
-                    groups[key] = {"destination": target, "protocol": row["protocol"], "port": row["port"],
-                                   "first_seen": row["first_seen"], "last_seen": row["last_seen"],
-                                   "clients": set(), "paths": set(), **dict.fromkeys(COUNTERS, 0)}
-                result = groups[key]
-                result["first_seen"] = min(result["first_seen"], row["first_seen"])
-                result["last_seen"] = max(result["last_seen"], row["last_seen"])
-                result["clients"].add((row["ingress"], row["peer"]))
-                result["paths"].add(row["path"])
-                for name in COUNTERS:
-                    result[name] += row[name]
+                known = target in known_ips
+                names = index.get((row["ingress"], row["peer"], target), {})
+                hostname = hostnames.get(target) if not known and ptr_enabled else None
+                if search and not names and not (group != "domain" and hostname and search in hostname):
+                    continue
+                if group == "domain":
+                    keys = ((name, "", 0) for name in names)
+                else:
+                    if group != "ip" and address.version == 4:
+                        target = str(ipaddress.ip_network((address, int(group)), strict=False))
+                    keys = ((target, row["protocol"], row["port"]),)
+                for key in keys:
+                    result = groups.get(key)
+                    if result is None:
+                        result = groups[key] = {
+                            "destination": key[0], "protocol": key[1], "port": key[2],
+                            "first_seen": row["first_seen"], "last_seen": row["last_seen"], "clients": set(),
+                            "paths": set(), "names": Counter(), "members": set(), "domainKnown": False,
+                            **dict.fromkeys(COUNTERS, 0)
+                        }
+                    result["first_seen"] = min(result["first_seen"], row["first_seen"])
+                    result["last_seen"] = max(result["last_seen"], row["last_seen"])
+                    result["clients"].add((row["ingress"], row["peer"]))
+                    result["paths"].add(row["path"])
+                    result["domainKnown"] |= known
+                    if group == "domain":
+                        result["members"].add(str(address))
+                    else:
+                        result["names"].update(names)
+                    for name in COUNTERS:
+                        result[name] += row[name]
 
         output = []
         for result in groups.values():
             result["traffic"] = result["bytes_up"] + result["bytes_down"]
-            if result["traffic"] >= min_traffic and result["connections"] >= min_connections:
-                output.append({**result, "clients": len(result["clients"]), "paths": sorted(result["paths"])})
-        return sorted(output, key=lambda row: (-row[sort], row["destination"], row["protocol"], row["port"]))
+            if result["traffic"] < min_traffic or result["connections"] < min_connections:
+                continue
+            members = result.pop("members")
+            names = result.pop("names")
+            result["clients"] = len(result["clients"])
+            result["paths"] = sorted(result["paths"])
+            if group == "domain":
+                result.update(domain=result["destination"], addresses=sorted(members),
+                              domains=[result["destination"]], domainCount=1, ptr=None)
+            else:
+                target = result["destination"]
+                result.update(domains=[name for name, _ in sorted(names.items(), key=lambda pair: (-pair[1], pair[0]))],
+                              domainCount=len(names), ptr=hostnames.get(target) if ptr_enabled and not result["domainKnown"] else None)
+            output.append(result)
+        return sorted(output, key=lambda row: (
+            -row[sort], -row["connections"] if session and sort == "traffic" else 0,
+            row["destination"], row["protocol"], row["port"]))
 
     def coverage(self, connection):
         grouped = defaultdict(set)

@@ -103,6 +103,12 @@ export default {
 						</RouterLink>
 					</li>
 					<li class="nav-item">
+						<RouterLink to="/gaming_guide" class="nav-link rounded-3" active-class="active">
+							<i class="bi bi-controller me-2"></i>
+							<LocaleText t="Gaming Guide"></LocaleText>
+						</RouterLink>
+					</li>
+					<li class="nav-item">
 						<RouterLink class="nav-link rounded-3" to="/webhooks"
 									active-class="active">
 							<i class="bi bi-postcard me-2"></i>

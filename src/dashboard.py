@@ -45,6 +45,9 @@ from modules.NewConfigurationTemplates import NewConfigurationTemplates
 from modules.SplitTunnelRules import RuleError, SplitTunnelRules
 from modules.SplitTunnelRouting import RoutingError
 from modules.DestinationCollector import DestinationCollector
+from modules.GamingSessions import catalog as gamingCatalog
+from modules.PeerPolicies import PeerPolicies
+from modules.PeerAccess import ACCESS_LOCK, change_peer_access, peer_access_locked
 from modules.DestinationStore import integer as collectorInteger
 
 class CustomJsonEncoder(DefaultJSONProvider):
@@ -110,21 +113,22 @@ def peerInformationBackgroundThread():
             try:
                 curKeys = list(WireguardConfigurations.keys())
                 for name in curKeys:
-                    if name in WireguardConfigurations.keys() and WireguardConfigurations.get(name) is not None:
-                        c = WireguardConfigurations.get(name)
-                        if c.getStatus():
-                            c.getPeersLatestHandshake()
-                            c.getPeersTransfer()
-                            c.getPeersEndpoint()
-                            c.getPeers()
-                            if DashboardConfig.GetConfig('WireGuardConfiguration', 'peer_tracking')[1] is True:
-                                print("[WGDashboard] Tracking Peers")
-                                if delay == 6:
-                                    if c.configurationInfo.PeerTrafficTracking:
-                                        c.logPeersTraffic()
-                                    if c.configurationInfo.PeerHistoricalEndpointTracking:
-                                        c.logPeersHistoryEndpoint()
-                            c.getRestrictedPeersList()
+                    with ACCESS_LOCK:
+                        if name in WireguardConfigurations.keys() and WireguardConfigurations.get(name) is not None:
+                            c = WireguardConfigurations.get(name)
+                            if c.getStatus():
+                                c.getPeersLatestHandshake()
+                                c.getPeersTransfer()
+                                c.getPeersEndpoint()
+                                c.getPeers()
+                                if DashboardConfig.GetConfig('WireGuardConfiguration', 'peer_tracking')[1] is True:
+                                    print("[WGDashboard] Tracking Peers")
+                                    if delay == 6:
+                                        if c.configurationInfo.PeerTrafficTracking:
+                                            c.logPeersTraffic()
+                                        if c.configurationInfo.PeerHistoricalEndpointTracking:
+                                            c.logPeersHistoryEndpoint()
+                                c.getRestrictedPeersList()
             except Exception as e:
                 app.logger.error(f"[WGDashboard] Background Thread #1 Error", e)
 
@@ -143,8 +147,9 @@ def peerJobScheduleBackgroundThread():
             try:
                 AllPeerJobs.runJob()
                 time.sleep(180)
-            except Exception as e:
-                app.logger.error("Background Thread #2 Error", e)
+            except Exception:
+                app.logger.exception("Background Thread #2 Error")
+                time.sleep(180)
 
 def gunicornConfig():
     _, app_ip = DashboardConfig.GetConfig("Server", "app_ip")
@@ -160,6 +165,7 @@ def ProtocolsEnabled() -> list[str]:
         protocols.append("wg")
     return protocols
 
+@peer_access_locked
 def InitWireguardConfigurationsList(startup: bool = False):
     if os.path.exists(DashboardConfig.GetConfig("Server", "wg_conf_path")[1]):
         confs = os.listdir(DashboardConfig.GetConfig("Server", "wg_conf_path")[1])
@@ -201,6 +207,7 @@ def startThreads():
     scheduleJobThread = threading.Thread(target=peerJobScheduleBackgroundThread, daemon=True)
     scheduleJobThread.start()
     threading.Thread(target=SplitTunnelRules.background, daemon=True).start()
+    threading.Thread(target=peerPolicies.background, args=(app,), daemon=True).start()
     if destinationCollector:
         destinationCollector.start()
     else:
@@ -242,6 +249,8 @@ with app.app_context():
     DashboardPlugins: DashboardPlugins = DashboardPlugins(app, WireguardConfigurations)
     DashboardWebHooks: DashboardWebHooks = DashboardWebHooks(DashboardConfig)
     NewConfigurationTemplates: NewConfigurationTemplates = NewConfigurationTemplates()
+    peerPolicies = PeerPolicies(WireguardConfigurations)
+    AllPeerJobs.peerPolicies = peerPolicies
     InitWireguardConfigurationsList(startup=True)
     SplitTunnelRules = SplitTunnelRules(WireguardConfigurations, DashboardConfig)
     try:
@@ -524,12 +533,14 @@ def API_addWireguardConfiguration():
     return ResponseObject()
 
 @app.get(f'{APP_PREFIX}/api/toggleWireguardConfiguration')
+@peer_access_locked
 def API_toggleWireguardConfiguration():
     configurationName = request.args.get('configurationName')
     if configurationName is None or len(
             configurationName) == 0 or configurationName not in WireguardConfigurations.keys():
         return ResponseObject(False, "Please provide a valid configuration name", status_code=404)
-    toggleStatus, msg = WireguardConfigurations[configurationName].toggleConfiguration()
+    configuration = WireguardConfigurations[configurationName]
+    toggleStatus, msg = configuration.toggleConfiguration()
     return ResponseObject(toggleStatus, msg, WireguardConfigurations[configurationName].Status)
 
 @app.post(f'{APP_PREFIX}/api/updateWireguardConfiguration')
@@ -590,6 +601,7 @@ def API_UpdateWireguardConfigurationRawFile():
     return ResponseObject(status=status, message=err)
 
 @app.post(f'{APP_PREFIX}/api/deleteWireguardConfiguration')
+@peer_access_locked
 def API_deleteWireguardConfiguration():
     data = request.get_json()
     if "ConfigurationName" not in data.keys() or data.get("ConfigurationName") is None or data.get("ConfigurationName") not in WireguardConfigurations.keys():
@@ -599,9 +611,12 @@ def API_deleteWireguardConfiguration():
     status = rp.deleteConfiguration()
     if not status:
         WireguardConfigurations[data.get("ConfigurationName")] = rp
+    else:
+        peerPolicies.configuration_changed(data["ConfigurationName"])
     return ResponseObject(status)
 
 @app.post(f'{APP_PREFIX}/api/renameWireguardConfiguration')
+@peer_access_locked
 def API_renameWireguardConfiguration():
     data = request.get_json()
     keys = ["ConfigurationName", "NewConfigurationName"]
@@ -617,6 +632,7 @@ def API_renameWireguardConfiguration():
     
     status, message = rc.renameConfiguration(data.get("NewConfigurationName"))
     if status:
+        peerPolicies.configuration_changed(data["ConfigurationName"], data["NewConfigurationName"])
         WireguardConfigurations[data.get("NewConfigurationName")] = (WireguardConfiguration(DashboardConfig, AllPeerJobs, AllPeerShareLinks, DashboardWebHooks, data.get("NewConfigurationName")) if rc.Protocol == 'wg' else AmneziaConfiguration(DashboardConfig, AllPeerJobs, AllPeerShareLinks, DashboardWebHooks, data.get("NewConfigurationName")))
     else:
         WireguardConfigurations[data.get("ConfigurationName")] = rc
@@ -788,71 +804,67 @@ def API_deleteDashboardAPIKey():
     return ResponseObject(False, "Dashboard API Keys function is disbaled")
     
 @app.post(f'{APP_PREFIX}/api/updatePeerSettings/<configName>')
+@peer_access_locked
 def API_updatePeerSettings(configName):
-    data = request.get_json()
-    id = data['id']
-    if len(id) > 0 and configName in WireguardConfigurations.keys():
-        name = data['name']
-        private_key = data['private_key']
-        dns_addresses = data['DNS']
-        allowed_ip = data['allowed_ip']
-        endpoint_allowed_ip = data['endpoint_allowed_ip']
-        preshared_key = data['preshared_key']
-        mtu = data['mtu']
-        keepalive = data['keepalive']
-        notes = data.get('notes', '')
-        wireguardConfig = WireguardConfigurations[configName]
-        foundPeer, peer = wireguardConfig.searchPeer(id)
-        if foundPeer:
-            if wireguardConfig.Protocol == 'wg':
-                status, msg = peer.updatePeer(name,
-                                              private_key,
-                                              preshared_key, 
-                                              dns_addresses,
-                                              allowed_ip,
-                                              endpoint_allowed_ip,
-                                              mtu,
-                                              keepalive,
-                                              notes)
-            else:
-                status, msg = peer.updatePeer(name,
-                                              private_key,
-                                              preshared_key,
-                                              dns_addresses,
-                                              allowed_ip,
-                                              endpoint_allowed_ip,
-                                              mtu,
-                                              keepalive,
-                                              notes)
-            wireguardConfig.getPeers()
-            DashboardWebHooks.RunWebHook('peer_updated', {
-                "configuration": wireguardConfig.Name,
-                "peers": [id]
-            })
-            return ResponseObject(status, msg)
-            
-    return ResponseObject(False, "Peer does not exist")
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return ResponseObject(False, "Provide peer settings.")
+    configuration = WireguardConfigurations.get(configName)
+    peer_id = data.get("id")
+    if not configuration or not isinstance(peer_id, str) or not peer_id:
+        return ResponseObject(False, "Peer does not exist")
+    try:
+        policy = peerPolicies.validate(data["peer_policy"]) if "peer_policy" in data else None
+        if set(data) == {"id", "peer_policy"}:
+            peerPolicies.set(configuration, [peer_id], policy)
+            return ResponseObject()
+        if not configuration.getStatus():
+            peerPolicies.evaluate(configuration)
+        found, peer = configuration.searchPeer(peer_id)
+        if not found:
+            return ResponseObject(False, "Peer does not exist or is restricted.")
+        required = {"name", "private_key", "preshared_key", "DNS", "allowed_ip", "endpoint_allowed_ip", "mtu", "keepalive"}
+        if required - data.keys():
+            return ResponseObject(False, "Provide all peer settings for a full update.")
+        status, message = peer.updatePeer(
+            data["name"], data["private_key"], data["preshared_key"], data["DNS"],
+            data["allowed_ip"], data["endpoint_allowed_ip"], data["mtu"], data["keepalive"], data.get("notes", "")
+        )
+        if status and policy is not None:
+            peerPolicies.set(configuration, [peer_id], policy)
+        configuration.getPeers()
+        DashboardWebHooks.RunWebHook("peer_updated", {"configuration": configuration.Name, "peers": [peer_id]})
+        return ResponseObject(status, message)
+    except (ValueError, RoutingError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+        return ResponseObject(False, str(error))
+
 
 @app.post(f'{APP_PREFIX}/api/resetPeerData/<configName>')
+@peer_access_locked
 def API_resetPeerData(configName):
-    data = request.get_json()
-    id = data['id']
-    type = data['type']
-    if len(id) == 0 or configName not in WireguardConfigurations.keys():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return ResponseObject(False, "Provide peer settings.")
+    configuration = WireguardConfigurations.get(configName)
+    peer_id, mode = data.get("id"), data.get("type")
+    if not configuration or not isinstance(peer_id, str) or not peer_id:
         return ResponseObject(False, "Configuration/Peer does not exist")
-    wgc = WireguardConfigurations.get(configName)
-    foundPeer, peer = wgc.searchPeer(id)
-    if not foundPeer:
-        return ResponseObject(False, "Configuration/Peer does not exist")
-    
-    resetStatus = peer.resetDataUsage(type)
-    if resetStatus:
-        wgc.restrictPeers([id])
-        wgc.allowAccessPeers([id])
-    
-    return ResponseObject(status=resetStatus)
+    try:
+        if peerPolicies.accounts_for(configName, peer_id):
+            return ResponseObject(peerPolicies.reset(configuration, peer_id, mode))
+        found, peer = configuration.searchPeer(peer_id)
+        if not found:
+            return ResponseObject(False, "Configuration/Peer does not exist")
+        if not peer.resetDataUsage(mode):
+            return ResponseObject(False, "Peer usage could not be reset.")
+        blocks = change_peer_access(configuration, [peer_id], allow=False)
+        change_peer_access(configuration, [peer_id], allow=True, saved_blocks=blocks)
+        return ResponseObject()
+    except (ValueError, RoutingError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+        return ResponseObject(False, str(error))
 
 @app.post(f'{APP_PREFIX}/api/deletePeers/<configName>')
+@peer_access_locked
 def API_deletePeers(configName: str) -> ResponseObject:
     data = request.get_json()
     peers = data['peers']
@@ -860,8 +872,14 @@ def API_deletePeers(configName: str) -> ResponseObject:
         if len(peers) == 0:
             return ResponseObject(False, "Please specify one or more peers", status_code=400)
         configuration = WireguardConfigurations.get(configName)
+        try:
+            peers = peerPolicies.peer_ids(peers)
+        except RuleError as error:
+            return ResponseObject(False, str(error))
         status, msg = configuration.deletePeers(peers, AllPeerJobs, AllPeerShareLinks)
-        
+        if not status:
+            return ResponseObject(False, msg)
+
         # Delete Assignment
         
         for p in peers:
@@ -874,6 +892,7 @@ def API_deletePeers(configName: str) -> ResponseObject:
     return ResponseObject(False, "Configuration does not exist", status_code=404)
 
 @app.post(f'{APP_PREFIX}/api/restrictPeers/<configName>')
+@peer_access_locked
 def API_restrictPeers(configName: str) -> ResponseObject:
     data = request.get_json()
     peers = data['peers']
@@ -881,8 +900,11 @@ def API_restrictPeers(configName: str) -> ResponseObject:
         if len(peers) == 0:
             return ResponseObject(False, "Please specify one or more peers")
         configuration = WireguardConfigurations.get(configName)
-        status, msg = configuration.restrictPeers(peers)
-        return ResponseObject(status, msg)
+        try:
+            status, message = peerPolicies.restrict(configuration, peers)
+            return ResponseObject(status, message)
+        except (ValueError, RoutingError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+            return ResponseObject(False, str(error))
     return ResponseObject(False, "Configuration does not exist", status_code=404)
 
 @app.post(f'{APP_PREFIX}/api/sharePeer/create')
@@ -941,6 +963,7 @@ def API_sharePeer_get():
     return ResponseObject(data=p.downloadPeer())
     
 @app.post(f'{APP_PREFIX}/api/allowAccessPeers/<configName>')
+@peer_access_locked
 def API_allowAccessPeers(configName: str) -> ResponseObject:
     data = request.get_json()
     peers = data['peers']
@@ -948,16 +971,20 @@ def API_allowAccessPeers(configName: str) -> ResponseObject:
         if len(peers) == 0:
             return ResponseObject(False, "Please specify one or more peers")
         configuration = WireguardConfigurations.get(configName)
-        status, msg = configuration.allowAccessPeers(peers)
-        return ResponseObject(status, msg)
+        try:
+            status, msg = peerPolicies.allow(configuration, peers)
+            return ResponseObject(status, msg)
+        except (ValueError, RoutingError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+            return ResponseObject(False, str(error))
     return ResponseObject(False, "Configuration does not exist")
 
 @app.post(f'{APP_PREFIX}/api/addPeers/<configName>')
+@peer_access_locked
 def API_addPeers(configName):
     if configName in WireguardConfigurations.keys():
         data: dict = request.get_json()
         try:
-            
+            policy = peerPolicies.validate(data["peer_policy"]) if "peer_policy" in data else None
 
             bulkAdd: bool = data.get("bulkAdd", False)
             bulkAddAmount: int = data.get('bulkAddAmount', 0)
@@ -1011,7 +1038,9 @@ def API_addPeers(configName):
                     keep_alive = 0
             
             if not config.getStatus():
-                config.toggleConfiguration()
+                status, message = config.toggleConfiguration()
+                if not status:
+                    return ResponseObject(False, message)
             ipStatus, availableIps = config.getAvailableIP(-1)
             ipCountStatus, numberOfAvailableIPs = config.getNumberOfAvailableIP()
             defaultIPSubnet = list(availableIps.keys())[0]
@@ -1052,11 +1081,11 @@ def API_addPeers(configName):
                 if len(keyPairs) == 0 or (bulkAdd and len(keyPairs) != bulkAddAmount):
                     return ResponseObject(False, "Generating key pairs by bulk failed")
                 status, addedPeers, message = config.addPeers(keyPairs)
+                if status and policy is not None and addedPeers:
+                    peerPolicies.set(config, [peer.id for peer in addedPeers], policy)
                 return ResponseObject(status=status, message=message, data=addedPeers)
     
             else:
-                if config.searchPeer(public_key)[0] is True:
-                    return ResponseObject(False, f"This peer already exist")
                 name = data.get("name", "")
                 private_key = data.get("private_key", "")
 
@@ -1072,6 +1101,8 @@ def API_addPeers(configName):
                         # Check if provided pubkey match provided private key
                         if public_key != genPub:
                             return ResponseObject(False, "Provided Public Key does not match provided Private Key")
+                if config.searchPeer(public_key)[0] or any(peer.id == public_key for peer in config.getRestrictedPeersList()):
+                    return ResponseObject(False, "This peer already exists")
                 if len(allowed_ips) == 0:
                     if ipStatus:
                         for subnet in availableIps.keys():
@@ -1110,9 +1141,13 @@ def API_addPeers(configName):
                         "notes": notes
                     }]
                 )
+                if status and policy is not None and addedPeers:
+                    peerPolicies.set(config, [peer.id for peer in addedPeers], policy)
                 return ResponseObject(status=status, message=message, data=addedPeers)
+        except (RuleError, RoutingError) as error:
+            return ResponseObject(False, str(error))
         except Exception as e:
-            app.logger.error("Add peers failed", e)
+            app.logger.exception("Add peers failed")
             return ResponseObject(False, f"Add peers failed.")
 
     return ResponseObject(False, "Configuration does not exist")
@@ -1158,6 +1193,7 @@ def API_getNumberOfAvailableIPs(configName):
     return ResponseObject(status=status, data=ips)
 
 @app.get(f'{APP_PREFIX}/api/getWireguardConfigurationInfo')
+@peer_access_locked
 def API_getConfigurationInfo():
     configurationName = request.args.get("configurationName")
     if not configurationName or configurationName not in WireguardConfigurations.keys():
@@ -1165,7 +1201,8 @@ def API_getConfigurationInfo():
     return ResponseObject(data={
         "configurationInfo": WireguardConfigurations[configurationName],
         "configurationPeers": WireguardConfigurations[configurationName].getPeersList(),
-        "configurationRestrictedPeers": WireguardConfigurations[configurationName].getRestrictedPeersList()
+        "configurationRestrictedPeers": WireguardConfigurations[configurationName].getRestrictedPeersList(),
+        "peerPolicies": peerPolicies.summary(configurationName),
     })
 
 @app.get(f'{APP_PREFIX}/api/getPeerHistoricalEndpoints')
@@ -1702,6 +1739,28 @@ def routingAdmin(handler):
             return ResponseObject(False, "The request could not be completed.")
     return authorized
 
+@app.get(f'{APP_PREFIX}/api/peerPolicies/<configName>')
+@routingAdmin
+def API_PeerPolicies_List(configName):
+    if configName not in WireguardConfigurations:
+        return ResponseObject(False, "Configuration does not exist.")
+    return ResponseObject(data={"peers": peerPolicies.summary(configName), "interval": peerPolicies.interval})
+
+
+@app.post(f'{APP_PREFIX}/api/peerPolicies/<configName>')
+@routingAdmin
+def API_PeerPolicies_Save(configName):
+    configuration = WireguardConfigurations.get(configName)
+    if not configuration:
+        return ResponseObject(False, "Configuration does not exist.")
+    request.max_content_length = 2 * 1024 * 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise RuleError("Provide peer IDs and policy settings.")
+    peerPolicies.set(configuration, data.get("peers"), {key: value for key, value in data.items() if key != "peers"})
+    return ResponseObject(data=peerPolicies.summary(configName))
+
+
 @app.get(f'{APP_PREFIX}/api/splitTunnelRules')
 @routingAdmin
 def API_SplitTunnelRules():
@@ -1726,6 +1785,44 @@ def API_SplitTunnelTags_Change(action):
     tag_id = SplitTunnelRules.change_tag(action, request.get_json(silent=True))
     return ResponseObject(data=tag_id)
 
+@app.get(f'{APP_PREFIX}/api/gamingGuide')
+@routingAdmin
+def API_GamingGuide():
+    if destinationCollector is None:
+        return ResponseObject(False, "The destination collector could not initialize. See the panel logs.")
+    store = destinationCollector.store
+    excluded = {tuple(item) for item in store.settings()["excluded"]}
+    clients = [client for client in store.clients() if (client["ingress"], client["peer"]) not in excluded]
+    try:
+        games = gamingCatalog()
+    except (OSError, ValueError):
+        app.logger.exception("Could not read the gaming catalog")
+        return ResponseObject(False, "The gaming catalog could not be loaded.")
+    return ResponseObject(data={"games": games, "sessions": destinationCollector.gaming.list(),
+                                "clients": clients, "ready": destinationCollector.runtime["gamingReady"],
+                                "error": destinationCollector.runtime["error"]})
+
+
+@app.post(f'{APP_PREFIX}/api/gamingGuide/session/<any(start, stop, delete):action>')
+@routingAdmin
+def API_GamingGuide_Session(action):
+    if destinationCollector is None:
+        return ResponseObject(False, "The destination collector could not initialize. See the panel logs.")
+    request.max_content_length = 8192
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise RuleError("Request body must be a JSON object.")
+    gaming = destinationCollector.gaming
+    if action == "start" and data.keys() == {"game", "client"}:
+        return ResponseObject(data=gaming.start(data["game"], data["client"]))
+    if action == "stop" and data.keys() == {"id"}:
+        return ResponseObject(data=gaming.stop(data["id"]))
+    if action == "delete" and data.keys() == {"id", "confirm"} and data["confirm"] is True:
+        gaming.delete(data["id"])
+        return ResponseObject()
+    raise RuleError("Invalid gaming session request.")
+
+
 @app.get(f'{APP_PREFIX}/api/collectedDestinations/status')
 @routingAdmin
 def API_CollectedDestinations_Status():
@@ -1734,7 +1831,7 @@ def API_CollectedDestinations_Status():
     return ResponseObject(data=destinationCollector.status())
 
 
-@app.post(f'{APP_PREFIX}/api/collectedDestinations/<any(list, export, settings, clear, add):action>')
+@app.post(f'{APP_PREFIX}/api/collectedDestinations/<any(list, export, settings, clear, add, dnsSettings, clearDomains):action>')
 @routingAdmin
 def API_CollectedDestinations(action):
     if destinationCollector is None:
@@ -1744,18 +1841,37 @@ def API_CollectedDestinations(action):
     if not isinstance(data, dict):
         raise RuleError("Request body must be a JSON object.")
     store = destinationCollector.store
+    dns_store = destinationCollector.dns.domains
+    gaming = destinationCollector.gaming
+    if action == "dnsSettings":
+        destinationCollector.dns.configure(data)
+        if not data["enabled"]:
+            destinationCollector.enrichment.clear()
+        return ResponseObject()
+    if action == "clearDomains":
+        if data.get("confirm") is not True:
+            raise RuleError("Confirm deletion of all collected domains.")
+        dns_store.clear()
+        destinationCollector.enrichment.clear()
+        return ResponseObject()
     if action == "settings":
-        store.configure(data)
+        store.configure(data, gaming=gaming)
         if not data["enrich"]:
             destinationCollector.enrichment.clear()
         return ResponseObject()
     if action == "clear":
         if data.get("confirm") is not True:
             raise RuleError("Confirm deletion of all collected destinations.")
-        store.delete_all()
+        store.delete_all(gaming=gaming)
         destinationCollector.enrichment.clear()
         return ResponseObject()
     if action == "add":
+        if "domain" in data:
+            if "destinations" in data:
+                raise RuleError("Choose either a domain or individual destinations.")
+            # Read the current retained mapping on the server and reuse safe bulk import.
+            name = data.pop("domain")
+            data["destinations"] = "\n".join(dns_store.addresses(name))
         destinations = data.get("destinations")
         if not isinstance(destinations, str):
             raise RuleError("Provide the selected destination IPs or CIDRs.")
@@ -1784,16 +1900,26 @@ def API_CollectedDestinations(action):
         SplitTunnelRules.change("import", {**values, "destinations": destinations})
         return ResponseObject()
 
-    rows = store.results(data.get("filters", {}))
+    enrichment = destinationCollector.enrichment
+    geo = store.settings()["enrich"]
+    gaming_session = gaming.get(data["session"]) if "session" in data else None
+    rows = store.results(data.get("filters", {}), dns_store, enrichment.hostnames(), allow_cached_ptr=geo,
+                         gaming=gaming, session=gaming_session)
     if action == "list":
         page = collectorInteger(data.get("page", 1), 1, 1000, "Page")
         visible = rows[(page - 1) * 50:page * 50]
-        if store.settings()["enrich"]:
-            destinationCollector.enrichment.annotate(visible)
-        return ResponseObject(data={"rows": visible, "total": len(rows)})
+        ptr = dns_store.settings()["enabled"] or geo
+        if ptr or geo:
+            enrichment.annotate(visible, ptr=ptr, geo=geo)
+        visible = [{**row, "domains": row["domains"][:30]} for row in visible]
+        result = {"rows": visible, "total": len(rows)}
+        if gaming_session:
+            result["session"] = gaming_session
+            result["sessionPaths"] = gaming.paths(gaming_session["id"])
+        return ResponseObject(data=result)
     if data.get("format") == "txt":
         return ResponseObject(data="".join(f"{address}\n" for address in dict.fromkeys(
-            row["destination"] for row in rows
+            address for row in rows for address in row.get("addresses", [row["destination"]])
         )))
     if data.get("format") != "csv":
         raise RuleError("Choose CSV or TXT export.")
@@ -1804,12 +1930,13 @@ def API_CollectedDestinations(action):
     writer = csv.writer(output)
     fields = ("destination", "protocol", "port", "connections", "bytes_up", "bytes_down",
               "packets_up", "packets_down", "clients", "first_seen", "last_seen")
-    writer.writerow([*fields, "paths"])
+    writer.writerow([*fields, "paths", "domains", "ptr", "domain_ips"])
     for row in rows:
         paths = ", ".join(row["paths"])
         if paths.startswith(("=", "+", "-", "@")):
             paths = "'" + paths
-        writer.writerow([*(row[field] for field in fields), paths])
+        writer.writerow([*(row[field] for field in fields), paths, ", ".join(row["domains"]),
+                         row["ptr"] or "", ", ".join(row.get("addresses", []))])
     return ResponseObject(data=output.getvalue())
 
 @app.get(f'{APP_PREFIX}/api/protocolsEnabled')

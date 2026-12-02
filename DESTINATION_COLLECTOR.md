@@ -12,6 +12,8 @@ The default flush is every 30 seconds, with earlier flushes once the in-memory b
 
 Select destination rows or IPv4 CIDR groups and choose **Add to Split Tunnel**. An existing rule acts as a template for additional destination rules with the same scope and target. New settings let you choose the client interface, outbound interface and scope. Split Tunnel validates the entire import, including whether a grouped CIDR overlaps a protected address. TXT export works with the Split Tunnel bulk importer. Optional PTR enrichment uses the system resolver with bounded, asynchronous requests. GeoIP and ASN are read from local GeoLite2 databases when `mmdblookup` and the corresponding files in `/usr/share/GeoIP` are available.
 
+For client-resolved names, see [Domains in Collected Destinations](DESTINATION_DOMAINS.md). For single-client game captures, see [Gaming Guide](GAMING_GUIDE.md).
+
 ## Setup and accounting
 
 The native panel worker requires Linux, `CAP_NET_ADMIN`, nftables with conntrack labels, and kernel conntrack netlink support. The Docker image built from this repository includes pyroute2, nftables and the `conntrack` diagnostic tool. With the standard Compose setup, both WireGuard interfaces and the collector operate in the WGDashboard container's network namespace.

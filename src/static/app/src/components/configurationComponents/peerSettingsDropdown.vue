@@ -222,7 +222,8 @@ export default {
 			</template>
 		</template>
 		<template v-else>
-			<li>
+			<li><button type="button" class="dropdown-item" @click="this.$emit('setting')">Peer policy</button></li>
+			<li v-if="!this.Peer.policy?.disabled_reason">
 				<a class="dropdown-item d-flex text-warning"
 
 				   @click="this.allowAccessPeer()"

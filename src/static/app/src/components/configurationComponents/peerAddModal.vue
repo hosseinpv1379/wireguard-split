@@ -15,6 +15,8 @@ import MtuInput from "@/components/configurationComponents/newPeersComponents/mt
 import PersistentKeepAliveInput
 	from "@/components/configurationComponents/newPeersComponents/persistentKeepAliveInput.vue";
 import {WireguardConfigurationsStore} from "@/stores/WireguardConfigurationsStore.js";
+import PeerPolicyFields from "./peerPolicyFields.vue";
+import {policyDraft, policyPayload} from "@/utilities/peerPolicy.js";
 import NotesInput from "./newPeersComponents/notesInput.vue";
 
 const dashboardStore = DashboardConfigurationStore()
@@ -37,6 +39,7 @@ const peerData = ref({
 })
 const availableIp = ref([])
 const saving = ref(false)
+const policy = ref(policyDraft())
 
 const route = useRoute()
 await fetchGet("/api/getAvailableIPs/" + route.params.id, {}, (res) => {
@@ -68,8 +71,15 @@ const allRequireFieldsFilled = computed(() => {
 })
 
 const peerCreate = () => {
+	let values;
+	try {
+		values = policyPayload(policy.value);
+	} catch (error) {
+		dashboardStore.newMessage("Server", error.message, "danger");
+		return;
+	}
 	saving.value = true
-	fetchPost("/api/addPeers/" + route.params.id, peerData.value, (res) => {
+	fetchPost("/api/addPeers/" + route.params.id, {...peerData.value, peer_policy: values}, (res) => {
 		if (res.status){
 			dashboardStore.newMessage("Server", "Peer created successfully", "success")
 			emits('addedPeers')
@@ -158,6 +168,7 @@ watch(() => {
 							
 							
 						</div>
+						<PeerPolicyFields v-model="policy" :disabled="saving" />
 						<div class="d-flex mt-2">
 							<button class="ms-auto btn btn-dark btn-brand rounded-3 px-3 py-2 shadow"
 							        :disabled="!allRequireFieldsFilled || saving"

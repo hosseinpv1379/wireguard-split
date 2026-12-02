@@ -19,6 +19,7 @@ services:
     # The following section, ports is very important for exposing more than one Wireguard/AmneziaWireguard interfaces.
     # Once you create a new configuration and assign a port in the dashboard, don't forget to add it to the ports as well.
     # Quick-tip: most Wireguard VPN tunnels use UDP. WGDashboard uses HTTP, so tcp.
+    # Tunnel DNS listens on selected WireGuard addresses. Leave port 53 unpublished.
     ports:
       - 10086:10086/tcp
       - 51820:51820/udp

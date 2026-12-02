@@ -1,4 +1,6 @@
 <script setup>
+import PeerPolicyFields from "./peerPolicyFields.vue";
+import {policyDraft, policyPayload} from "@/utilities/peerPolicy.js";
 import LocaleText from "@/components/text/localeText.vue";
 import {computed, reactive, ref, useTemplateRef, watch} from "vue";
 import {fetchGet, fetchPost} from "@/utilities/fetch.js";
@@ -46,6 +48,30 @@ const route = useRoute()
 const dashboardStore = DashboardConfigurationStore()
 const emit = defineEmits(["refresh", "close"])
 const submitting = ref(false)
+const editingPolicy = ref(false)
+const policy = ref(policyDraft())
+const policyFields = ref({quota: true, expiry: true})
+const submitPolicy = async () => {
+	let values;
+	try {
+		values = policyPayload(policy.value, policyFields.value);
+	} catch (error) {
+		dashboardStore.newMessage("Server", error.message, "danger");
+		return;
+	}
+	submitting.value = true;
+	try {
+		await fetchPost(`/api/peerPolicies/${route.params.id}`, {peers: selectedPeers.value, ...values}, (res) => {
+			dashboardStore.newMessage("Server", res.status ? "Peer policies saved" : res.message, res.status ? "success" : "danger");
+			if (res.status) {
+				editingPolicy.value = false;
+				emit("refresh");
+			}
+		});
+	} finally {
+		submitting.value = false;
+	}
+};
 const submitDelete = () => {
 	submitting.value = true;
 	fetchPost(`/api/deletePeers/${route.params.id}`, {
@@ -177,7 +203,18 @@ const clearDownload = () => {
 							</span>
 						</button>
 					</div>
-					<div class="card-footer px-4 py-3 gap-2 d-flex align-items-center">
+					<form v-if="editingPolicy" class="px-4 py-3 border-top" @submit.prevent="submitPolicy">
+						<div class="d-flex flex-wrap gap-3 mb-2">
+							<label><input v-model="policyFields.quota" type="checkbox" class="form-check-input me-1" :disabled="submitting"> Set traffic limit</label>
+							<label><input v-model="policyFields.expiry" type="checkbox" class="form-check-input me-1" :disabled="submitting"> Set expiry</label>
+						</div>
+						<PeerPolicyFields v-model="policy" :quota="policyFields.quota" :expiry="policyFields.expiry" :disabled="submitting" />
+						<div class="d-flex gap-2 mt-3">
+							<button class="btn btn-primary" :disabled="submitting || !selectedPeers.length || (!policyFields.quota && !policyFields.expiry)">Apply to {{ selectedPeers.length }} peers</button>
+							<button type="button" class="btn btn-outline-secondary" :disabled="submitting" @click="editingPolicy = false">Cancel</button>
+						</div>
+					</form>
+					<div v-else class="card-footer px-4 py-3 gap-2 d-flex align-items-center">
 						<template v-if="!deleteConfirmation && !downloadConfirmation">
 							<button class="btn bg-primary-subtle text-primary-emphasis border-primary-subtle rounded-3"
 							        :disabled="selectedPeers.length === 0 || submitting"
@@ -189,6 +226,7 @@ const clearDownload = () => {
 								<i class="bi bi-check-circle-fill me-2"></i>
 								<LocaleText :t="selectedPeers.length + ' Peer' + (selectedPeers.length > 1 ? 's':'')"></LocaleText>
 							</span>
+							<button type="button" class="btn btn-outline-primary" :disabled="!selectedPeers.length || submitting" @click="editingPolicy = true">Set quota / expiry</button>
 							<button class="btn bg-danger-subtle text-danger-emphasis border-danger-subtle ms-auto rounded-3"
 							        @click="deleteConfirmation = true"
 							        :disabled="selectedPeers.length === 0 || submitting"

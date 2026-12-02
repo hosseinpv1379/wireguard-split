@@ -12,6 +12,8 @@ from flask import current_app
 from .DatabaseConnection import ConnectionString
 from .DashboardConfig import DashboardConfig
 from .Peer import Peer
+from .PeerAccess import change_peer_access, peer_access_locked
+from .SplitTunnelRouting import RoutingError
 from .PeerJobs import PeerJobs
 from .PeerShareLinks import PeerShareLinks
 from .Utilities import StringToBoolean, \
@@ -611,143 +613,43 @@ class WireguardConfiguration:
         return False, None
 
     def allowAccessPeers(self, listOfPublicKeys) -> tuple[bool, str]:
-        if not self.getStatus():
-            self.toggleConfiguration()
-        with self.engine.begin() as conn:
-            for i in listOfPublicKeys:
-                stmt = self.peersRestrictedTable.select().where(
-                    self.peersRestrictedTable.columns.id == i
-                )
-                restrictedPeer = conn.execute(stmt).mappings().fetchone()
-                if restrictedPeer is not None:
-                    conn.execute(
-                        self.peersTable.insert().from_select(
-                            [c.name for c in self.peersTable.columns],
-                            stmt
-                        )
-                    )
-                    conn.execute(
-                        self.peersRestrictedTable.delete().where(
-                            self.peersRestrictedTable.columns.id == i
-                        )
-                    )
-
-                    presharedKeyExist = len(restrictedPeer['preshared_key']) > 0
-                    rd = random.Random()
-                    uid = str(uuid.UUID(int=rd.getrandbits(128), version=4))
-                    if presharedKeyExist:
-                        with open(uid, "w+") as f:
-                            f.write(restrictedPeer['preshared_key'])
-
-                    newAllowedIPs = restrictedPeer['allowed_ip'].replace(" ", "")
-                    if not CheckAddress(newAllowedIPs):
-                        return False, "Allowed IPs entry format is incorrect"
-
-                    if not CheckPeerKey(restrictedPeer["id"]):
-                        return False, "Peer key format is incorrect"
-
-                    command = [self.Protocol, "set", self.Name, "peer", restrictedPeer["id"], "allowed-ips", newAllowedIPs, "preshared-key", uid if presharedKeyExist else "/dev/null"]
-                    subprocess.check_output(command, stderr=subprocess.STDOUT)
-
-                    if presharedKeyExist: os.remove(uid)
-                else:
-                    return False, "Failed to allow access of peer " + i
-        if not self.__wgSave():
-            return False, "Failed to save configuration through WireGuard"
-        self.getPeers()
-        return True, "Allow access successfully"
+        try:
+            change_peer_access(self, listOfPublicKeys, allow=True)
+            return True, "Allow access successfully"
+        except (RoutingError, ValueError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+            return False, str(error)
 
     def restrictPeers(self, listOfPublicKeys) -> tuple[bool, str]:
-        numOfRestrictedPeers = 0
-        numOfFailedToRestrictPeers = 0
-        if not self.getStatus():
-            self.toggleConfiguration()
+        try:
+            changed = change_peer_access(self, listOfPublicKeys, allow=False)
+            return True, f"Restricted {len(changed)} peer(s)"
+        except (RoutingError, ValueError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+            return False, str(error)
 
-        with self.engine.begin() as conn:
-            for p in listOfPublicKeys:
-                found, pf = self.searchPeer(p)
-                if found:
-                    try:
-                        command = [self.Protocol, "set", self.Name, "peer", pf.id, "remove"]
-                        subprocess.check_output(command, stderr=subprocess.STDOUT)
-
-                        conn.execute(
-                            self.peersRestrictedTable.insert().from_select(
-                                [c.name for c in self.peersTable.columns],
-                                self.peersTable.select().where(
-                                    self.peersTable.columns.id == pf.id
-                                )
-                            )
-                        )
-                        conn.execute(
-                            self.peersRestrictedTable.update().values({
-                                "status": "stopped"
-                            }).where(
-                                self.peersRestrictedTable.columns.id == pf.id
-                            )
-                        )
-                        conn.execute(
-                            self.peersTable.delete().where(
-                                self.peersTable.columns.id == pf.id
-                            )
-                        )
-                        numOfRestrictedPeers += 1
-                    except Exception as e:
-                        traceback.print_stack()
-                        numOfFailedToRestrictPeers += 1
-
-        if not self.__wgSave():
-            return False, "Failed to save configuration through WireGuard"
-        self.getRestrictedPeers()
-        self.getPeers()
-        if numOfRestrictedPeers == len(listOfPublicKeys):
-            return True, f"Restricted {numOfRestrictedPeers} peer(s)"
-        return False, f"Restricted {numOfRestrictedPeers} peer(s) successfully. Failed to restrict {numOfFailedToRestrictPeers} peer(s)"
-
-
+    @peer_access_locked
     def deletePeers(self, listOfPublicKeys, AllPeerJobs: PeerJobs, AllPeerShareLinks: PeerShareLinks) -> tuple[bool, str]:
-        numOfDeletedPeers = 0
-        numOfFailedToDeletePeers = 0
-        deleted = []
-        if not self.getStatus():
-            self.toggleConfiguration()
-        with self.engine.begin() as conn:
-            for p in listOfPublicKeys:
-                found, pf = self.searchPeer(p)
-                for job in pf.jobs:
+        try:
+            peers = {peer.id: peer for peer in self.getPeersList() + self.getRestrictedPeersList()}
+            if not listOfPublicKeys or set(listOfPublicKeys) - peers.keys():
+                return False, "One or more peers do not exist"
+            deleted = list(dict.fromkeys(listOfPublicKeys))
+            policies = AllPeerJobs.peerPolicies
+            change_peer_access(self, deleted, allow=False)
+            with self.engine.begin() as conn:
+                conn.execute(self.peersRestrictedTable.delete().where(self.peersRestrictedTable.c.id.in_(deleted)))
+                if policies is not None:
+                    policies.forget(self, deleted, connection=conn)
+            for key in deleted:
+                for job in peers[key].jobs:
                     AllPeerJobs.deleteJob(job)
-                for shareLink in pf.ShareLink:
+                for shareLink in peers[key].ShareLink:
                     AllPeerShareLinks.updateLinkExpireDate(shareLink.ShareID, datetime.now())
-                if found:
-                    try:
-                        subprocess.check_output(f"{self.Protocol} set {self.Name} peer {pf.id} remove",
-                                                shell=True, stderr=subprocess.STDOUT)
-                        conn.execute(
-                            self.peersTable.delete().where(
-                                self.peersTable.columns.id == pf.id
-                            )
-                        )
-                        deleted.append(pf.id)
-                        numOfDeletedPeers += 1
-                    except Exception as e:
-                        numOfFailedToDeletePeers += 1
-
-        if not self.__wgSave():
-            return False, "Failed to save configuration through WireGuard"
-
-        self.getPeers()
-        
-        if numOfDeletedPeers == 0 and numOfFailedToDeletePeers == 0:
-            return False, "No peer(s) to delete found"
-        
-        if numOfDeletedPeers == len(listOfPublicKeys):
-            self.DashboardWebHooks.RunWebHook("peer_deleted", {
-                "configuration": self.Name,
-                "peers": deleted
-            })
-            return True, f"Deleted {numOfDeletedPeers} peer(s)"
-        
-        return False, f"Deleted {numOfDeletedPeers} peer(s) successfully. Failed to delete {numOfFailedToDeletePeers} peer(s)"
+            self.getRestrictedPeers()
+            self.getPeers()
+            self.DashboardWebHooks.RunWebHook("peer_deleted", {"configuration": self.Name, "peers": deleted})
+            return True, f"Deleted {len(deleted)} peer(s)"
+        except (RoutingError, ValueError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+            return False, str(error)
 
     def __wgSave(self) -> tuple[bool, str] | tuple[bool, None]:
         try:
@@ -761,7 +663,7 @@ class WireguardConfiguration:
 
     def getPeersLatestHandshake(self):
         if not self.getStatus():
-            self.toggleConfiguration()
+            return
         try:
             command = [self.Protocol, "show", self.Name, "latest-handshakes"]
             latestHandshake = subprocess.check_output(command, stderr=subprocess.STDOUT)
@@ -799,9 +701,10 @@ class WireguardConfiguration:
                     )
                 count += 2
 
+    @peer_access_locked
     def getPeersTransfer(self):
         if not self.getStatus():
-            self.toggleConfiguration()
+            return
         # try:
         command = [self.Protocol, "show", self.Name, "transfer"]
         data_usage = subprocess.check_output(command, stderr=subprocess.STDOUT)
@@ -858,7 +761,7 @@ class WireguardConfiguration:
 
     def getPeersEndpoint(self):
         if not self.getStatus():
-            self.toggleConfiguration()
+            return
         try:
             command = [self.Protocol, "show", self.Name, "endpoints"]
             data_usage = subprocess.check_output(command, stderr=subprocess.STDOUT)
@@ -878,9 +781,15 @@ class WireguardConfiguration:
                 )
                 count += 2
 
+    @peer_access_locked
     def toggleConfiguration(self) -> tuple[bool, str] | tuple[bool, None]:
         self.getStatus()
         if self.Status:
+            if self.AllPeerJobs.peerPolicies is not None:
+                try:
+                    self.AllPeerJobs.peerPolicies.sample(self)
+                except (RoutingError, ValueError, OSError, sqlalchemy.exc.SQLAlchemyError):
+                    current_app.logger.exception("Could not sample peer counters before stopping %s", self.Name)
             try:
                 command = [f"{self.Protocol}-quick", "down", self.Name]
                 check = subprocess.check_output(command, stderr=subprocess.STDOUT)
@@ -890,12 +799,16 @@ class WireguardConfiguration:
                 return False, str(exc.output.strip().decode("utf-8"))
         else:
             try:
+                if self.AllPeerJobs.peerPolicies is not None:
+                    self.AllPeerJobs.peerPolicies.evaluate(self)
                 command = [f"{self.Protocol}-quick", "up", self.Name]
                 check = subprocess.check_output(command, stderr=subprocess.STDOUT)
 
                 self.addAutostart()
             except subprocess.CalledProcessError as exc:
                 return False, str(exc.output.strip().decode("utf-8"))
+            except (RoutingError, ValueError, OSError, sqlalchemy.exc.SQLAlchemyError) as error:
+                return False, str(error)
         self.__parseConfigurationFile()
         self.getStatus()
         return True, None

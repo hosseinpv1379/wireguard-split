@@ -1,0 +1,52 @@
+[
+  {
+    "id": "war-thunder",
+    "name": "War Thunder",
+    "confidence": "verified",
+    "protocols": [
+      {"protocol": "tcp", "ports": ["80", "443", "5222", "7800-7802", "7850-7854", "8443"]},
+      {"protocol": "udp", "ports": ["3478-3480", "16172", "20000-30000"]}
+    ],
+    "notes": {
+      "en": "Gaijin lists these for the game. Launcher and development builds use additional ports. Capture a match to see the actual remote endpoints.",
+      "fa": "Gaijin این پورت‌ها را برای خود بازی اعلام کرده است. لانچر و نسخهٔ توسعه پورت‌های دیگری دارند. مقصدهای مسابقه را با یک نشست آزمایشی بررسی کنید."
+    },
+    "source": "https://support.gaijin.net/hc/en-us/articles/200070211--War-Thunder-game-ports"
+  },
+  {
+    "id": "warzone-steam",
+    "name": "Call of Duty: Warzone (Steam)",
+    "confidence": "verified",
+    "protocols": [
+      {"protocol": "tcp", "ports": ["3074", "27015", "27036"]},
+      {"protocol": "udp", "ports": ["3074", "27015", "27031-27036"]}
+    ],
+    "notes": {
+      "en": "The Activision table lists these for the Steam edition. Other PC and console editions have different entries. Check the game session before using these as destination ports.",
+      "fa": "جدول Activision این پورت‌ها را برای نسخهٔ Steam نشان می‌دهد. نسخه‌های دیگر رایانه و کنسول ردیف‌های متفاوتی دارند. پیش از استفاده به‌عنوان پورت مقصد، یک نشست بازی را بررسی کنید."
+    },
+    "source": "https://support.activision.com/articles/ports-used-for-call-of-duty-games"
+  },
+  {
+    "id": "fortnite",
+    "name": "Fortnite",
+    "confidence": "unverified",
+    "protocols": [{"protocol": "udp", "ports": []}],
+    "notes": {
+      "en": "Epic identifies gameplay as UDP. Its separate firewall article covers Fortnite and the launcher together. Match destination ports can vary. Capture a match to identify them.",
+      "fa": "Epic استفاده از UDP در بازی را تأیید می‌کند. مقالهٔ فایروال آن هم بازی و هم لانچر را پوشش می‌دهد. پورت مقصد مسابقه ممکن است تغییر کند. برای پیدا کردن آن یک نشست بگیرید."
+    },
+    "source": "https://www.epicgames.com/help/c-36624475/c-5719341627163/a22355516?lang=en-US"
+  },
+  {
+    "id": "counter-strike-2",
+    "name": "Counter-Strike 2",
+    "confidence": "unverified",
+    "protocols": [],
+    "notes": {
+      "en": "Valve publishes Steam-wide port ranges. A CS2-specific remote port list was not confirmed. Capture a match since the server or relay endpoint can vary.",
+      "fa": "Valve بازه‌هایی را برای کل Steam منتشر کرده است. فهرست پورت مقصد مخصوص CS2 تأیید نشد. برای دیدن مقصد واقعی مسابقه یا Relay یک نشست بگیرید."
+    },
+    "source": "https://help.steampowered.com/en/faqs/view/2ea8-4d75-da21-31eb"
+  }
+]
