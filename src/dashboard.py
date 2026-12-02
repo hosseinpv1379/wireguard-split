@@ -1710,7 +1710,7 @@ def API_SplitTunnelRules():
 @app.get(f'{APP_PREFIX}/api/splitTunnelRules/export')
 @routingAdmin
 def API_SplitTunnelRules_Export():
-    return ResponseObject(data=SplitTunnelRules.export())
+    return ResponseObject(data=SplitTunnelRules.export(request.args.get("tag_id")))
 
 @app.post(f'{APP_PREFIX}/api/splitTunnelRules/<any(save, delete, toggle, import):action>')
 @routingAdmin
@@ -1718,6 +1718,13 @@ def API_SplitTunnelRules_Change(action):
     request.max_content_length = 2 * 1024 * 1024
     SplitTunnelRules.change(action, request.get_json(silent=True))
     return ResponseObject()
+
+@app.post(f'{APP_PREFIX}/api/splitTunnelTags/<any(save, delete, bulk):action>')
+@routingAdmin
+def API_SplitTunnelTags_Change(action):
+    request.max_content_length = 2 * 1024 * 1024
+    tag_id = SplitTunnelRules.change_tag(action, request.get_json(silent=True))
+    return ResponseObject(data=tag_id)
 
 @app.get(f'{APP_PREFIX}/api/collectedDestinations/status')
 @routingAdmin
@@ -1756,13 +1763,22 @@ def API_CollectedDestinations(action):
             rule_id = data["existing"]
             if not isinstance(rule_id, str):
                 raise RuleError("Choose an existing split tunnel rule.")
+            if data.keys() - {"existing", "destinations", "tag_id", "new_tag"}:
+                raise RuleError("Request contains unknown fields.")
             with SplitTunnelRules.engine.connect() as connection:
                 rule = connection.execute(SplitTunnelRules.rules.select().where(
                     SplitTunnelRules.rules.c.id == rule_id)).mappings().one_or_none()
+                members = SplitTunnelRules.tag_members
+                inherited_tag = connection.scalar(sqlalchemy.select(members.c.tag_id).where(
+                    members.c.rule_id == rule_id
+                ))
             if rule is None:
                 raise RuleError("Split tunnel rule no longer exists.")
             fields = ("ingress", "target", "scope", "peers", "note", "enabled")
             values = {key: rule[key] for key in fields}
+            values.update({key: data[key] for key in ("tag_id", "new_tag") if key in data})
+            if "tag_id" not in values and "new_tag" not in values:
+                values["tag_id"] = inherited_tag
         else:
             values = {key: value for key, value in data.items() if key != "destinations"}
         SplitTunnelRules.change("import", {**values, "destinations": destinations})

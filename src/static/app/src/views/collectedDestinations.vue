@@ -1,6 +1,7 @@
 <script setup>
 import {computed, onMounted, onUnmounted, ref} from "vue";
 import {fetchGet, fetchPost} from "@/utilities/fetch.js";
+import SplitTunnelTagPicker from "@/components/configurationComponents/splitTunnelTagPicker.vue";
 import LocaleText from "@/components/text/localeText.vue";
 
 const endpoint = "/api/collectedDestinations";
@@ -19,7 +20,9 @@ const message = ref("");
 const error = ref("");
 const busy = ref(false);
 const rule = ref(null);
-const split = ref({rules: [], interfaces: {}});
+const split = ref({rules: [], interfaces: {}, tags: []});
+const tagSelection = ref("");
+const tagDraft = ref({});
 const clientSearch = ref("");
 let timer;
 let polling = false;
@@ -146,6 +149,8 @@ async function chooseRule() {
 			return;
 		}
 		split.value = result.data;
+		tagSelection.value = "";
+		tagDraft.value = {name: "", color: "", note: ""};
 		rule.value = {existing: "", ingress: applied.value.client?.[0] ?? ingressOptions.value[0] ?? "",
 			target: "", scope: "all", peers: [], enabled: true, note: ""};
 	});
@@ -154,7 +159,13 @@ async function chooseRule() {
 function saveRule() {
 	const {existing, ...fields} = rule.value;
 	const values = existing ? {existing} : fields;
-	return post("add", {...values, destinations: selectedDestinations.value.join("\n")}, () => {
+	const tag = {};
+	if (tagSelection.value === "new") {
+		tag.new_tag = {...tagDraft.value, color: tagDraft.value.color || null};
+	} else if (tagSelection.value !== "inherit") {
+		tag.tag_id = tagSelection.value || null;
+	}
+	return post("add", {...values, ...tag, destinations: selectedDestinations.value.join("\n")}, () => {
 		rule.value = null;
 		selected.value.clear();
 		message.value = "Split tunnel rules saved.";
@@ -289,7 +300,7 @@ onUnmounted(() => clearInterval(timer));
 		<form v-if="rule" class="card card-body mb-3" @submit.prevent="saveRule">
 			<h3 class="h6">Add selected destinations</h3>
 			<label>Use rule settings
-				<select v-model="rule.existing" class="form-select">
+				<select v-model="rule.existing" class="form-select" @change="tagSelection = rule.existing ? 'inherit' : ''">
 					<option value="">Create rules with new settings</option>
 					<option v-for="item in split.rules" :key="item.id" :value="item.id">
 						{{ item.destination }} · {{ item.ingress }} → {{ item.target }} · {{ item.scope }}
@@ -325,6 +336,9 @@ onUnmounted(() => clearInterval(timer));
 				<label class="col-md-4 align-self-end"><input v-model="rule.enabled" type="checkbox" class="form-check-input me-2"> Enabled</label>
 			</div>
 			<p v-else class="small text-body-secondary mt-2 mb-0">New destination rules inherit the selected rule’s settings.</p>
+			<div class="mt-2">
+				<SplitTunnelTagPicker v-model="tagSelection" v-model:draft="tagDraft" :tags="split.tags ?? []" :inherit="Boolean(rule.existing)" />
+			</div>
 			<div class="d-flex gap-2 mt-3">
 				<button class="btn btn-primary" type="submit" :disabled="busy || (!rule.existing && rule.scope === 'selected' && !rule.peers.length)">Save rules</button>
 				<button class="btn btn-outline-secondary" type="button" :disabled="busy" @click="rule = null">Cancel</button>

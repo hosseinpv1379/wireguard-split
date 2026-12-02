@@ -2,11 +2,19 @@
 import {computed, onMounted, onUnmounted, ref} from "vue";
 import {fetchGet, fetchPost} from "@/utilities/fetch.js";
 import {DashboardConfigurationStore} from "@/stores/DashboardConfigurationStore.js";
+import SplitTunnelTagPicker from "@/components/configurationComponents/splitTunnelTagPicker.vue";
 import LocaleText from "@/components/text/localeText.vue";
 
 const endpoint = "/api/splitTunnelRules";
 const dashboard = DashboardConfigurationStore();
 const rules = ref([]);
+const tags = ref([]);
+const tagFilter = ref("all");
+const tagForm = ref(null);
+const tagOperation = ref(null);
+const tagError = ref("");
+const tagSelection = ref("");
+const tagDraft = ref({});
 const interfaces = ref({});
 const applyError = ref("");
 const formError = ref("");
@@ -28,10 +36,17 @@ const clients = computed(() => {
 	return [...available, ...missing];
 });
 const targets = computed(() => Object.keys(interfaces.value).filter(name => name !== form.value?.ingress));
+const tagMap = computed(() => Object.fromEntries(tags.value.map(tag => [tag.id, tag])));
+const currentTag = computed(() => tagMap.value[tagFilter.value]);
+const untaggedCount = computed(() => rules.value.filter(rule => !rule.tag_id).length);
+const tagIngresses = computed(() => [...new Set(rules.value.filter(rule => rule.tag_id === tagFilter.value)
+	.map(rule => rule.ingress))].sort());
 const filteredRules = computed(() => {
 	const search = filter.value.trim().toLowerCase();
-	return rules.value.filter(rule => [rule.destination, rule.ingress, rule.target, rule.note]
-		.some(value => value.toLowerCase().includes(search)));
+	return rules.value.filter(rule =>
+		(tagFilter.value === "all" || (rule.tag_id ?? "untagged") === tagFilter.value) &&
+		[rule.destination, rule.ingress, rule.target, rule.note].some(value => value.toLowerCase().includes(search))
+	);
 });
 const pageCount = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / pageSize)));
 const visibleRules = computed(() => filteredRules.value.slice((page.value - 1) * pageSize, page.value * pageSize));
@@ -46,6 +61,11 @@ async function refresh() {
 				return;
 			}
 			rules.value = result.data.rules;
+			tags.value = result.data.tags ?? [];
+			if (!["all", "untagged"].includes(tagFilter.value) && !tagMap.value[tagFilter.value]) {
+				tagFilter.value = "all";
+				tagOperation.value = null;
+			}
 			interfaces.value = result.data.interfaces;
 			applyError.value = result.data.error ?? "";
 			page.value = Math.min(page.value, pageCount.value);
@@ -56,6 +76,8 @@ async function refresh() {
 }
 
 function startForm(action, rule) {
+	tagSelection.value = rule ? rule.tag_id ?? "" : currentTag.value?.id ?? "";
+	tagDraft.value = {name: "", color: "", note: ""};
 	mode.value = action;
 	formError.value = "";
 	form.value = rule ? {
@@ -96,8 +118,83 @@ function removeRule(rule) {
 	}
 }
 
+function submitRule() {
+	const tag = tagSelection.value === "new"
+		? {new_tag: {...tagDraft.value, color: tagDraft.value.color || null}}
+		: {tag_id: tagSelection.value || null};
+	return change(mode.value, {...form.value, ...tag});
+}
+
+function selectTag(id) {
+	tagFilter.value = id;
+	tagOperation.value = null;
+	tagForm.value = null;
+	tagError.value = "";
+	page.value = 1;
+}
+
+function editTag(tag) {
+	tagOperation.value = null;
+	tagError.value = "";
+	tagForm.value = {...(tag ? {id: tag.id} : {}), name: tag?.name ?? "", color: tag?.color ?? "", note: tag?.note ?? ""};
+}
+
+function prepareTagOperation(operation) {
+	tagForm.value = null;
+	tagError.value = "";
+	tagOperation.value = operation === "delete"
+		? {delete_rules: false}
+		: {operation, target: "", scope: "all", peersByIngress: Object.fromEntries(tagIngresses.value.map(name => [name, []])), tag_id: ""};
+}
+
+async function changeTag(action, data) {
+	busy.value = true;
+	tagError.value = "";
+	try {
+		await fetchPost(`/api/splitTunnelTags/${action}`, data, result => {
+			if (!result.status) {
+				tagError.value = result.message;
+				return;
+			}
+			tagForm.value = null;
+			tagOperation.value = null;
+		});
+		await refresh();
+	} finally {
+		busy.value = false;
+	}
+}
+
+function submitTagOperation() {
+	const {operation, target, scope, peersByIngress, tag_id, delete_rules} = tagOperation.value;
+	const id = currentTag.value.id;
+	if (!operation) {
+		if (window.confirm(delete_rules ? "Delete this tag and all its rules?" : "Delete this tag and keep its rules?")) {
+			return changeTag("delete", {id, delete_rules});
+		}
+		return;
+	}
+	const values = {target: {target}, scope: {scope, peers_by_ingress: scope === "selected" ? peersByIngress : {}},
+		move: {tag_id: tag_id || null}};
+	return changeTag("bulk", {id, operation, ...values[operation]});
+}
+
+function deleteTagRules() {
+	if (window.confirm(`Delete all rules in ${currentTag.value.name}?`)) {
+		return changeTag("bulk", {id: currentTag.value.id, operation: "delete_rules"});
+	}
+}
+
+function tagState(tag) {
+	if (!tag.rule_count) return "Empty";
+	if (!tag.enabled_count) return "Disabled";
+	return tag.enabled_count === tag.rule_count ? "Enabled" : "Mixed";
+}
+
 async function exportRules(format) {
-	await fetchGet(`${endpoint}/export`, {}, result => {
+	const params = format === "txt" && tagFilter.value !== "all" ? {tag_id: tagFilter.value} : {};
+	const name = currentTag.value?.name ?? "untagged";
+	await fetchGet(`${endpoint}/export`, params, result => {
 		if (!result.status) {
 			dashboard.newMessage("Split Tunnel Rules", result.message, "warning");
 			return;
@@ -107,7 +204,7 @@ async function exportRules(format) {
 		const url = URL.createObjectURL(new Blob([content], {type: full ? "application/json" : "text/plain"}));
 		const link = document.createElement("a");
 		link.href = url;
-		link.download = `split-tunnel-rules.${format}`;
+		link.download = params.tag_id ? `split-tunnel-${name}.txt` : `split-tunnel-rules.${format}`;
 		link.click();
 		setTimeout(() => URL.revokeObjectURL(url), 1000);
 	});
@@ -127,14 +224,96 @@ onUnmounted(() => clearInterval(timer));
 			<div class="d-flex flex-wrap gap-2">
 				<button class="btn btn-primary" :disabled="busy || !clientInterfaces.length" @click="startForm('save')">Add rule</button>
 				<button class="btn btn-outline-secondary" :disabled="busy || !clientInterfaces.length" @click="startForm('import')">Bulk import</button>
-				<button class="btn btn-outline-secondary" :disabled="!rules.length" @click="exportRules('txt')">Export IP/CIDRs</button>
-				<button class="btn btn-outline-secondary" :disabled="!rules.length" @click="exportRules('json')">Export rules</button>
+				<button class="btn btn-outline-secondary" :disabled="!(currentTag?.rule_count ?? (tagFilter === 'untagged' ? untaggedCount : rules.length))" @click="exportRules('txt')">Export IP/CIDRs</button>
+				<button class="btn btn-outline-secondary" :disabled="!rules.length" @click="exportRules('json')">Export all rules</button>
 			</div>
 		</div>
 
 		<div v-if="applyError" class="alert alert-warning" role="alert">{{ applyError }}</div>
 
-		<form v-if="form" class="card card-body mb-3" @submit.prevent="change(mode, form)">
+		<nav class="d-flex flex-wrap gap-2 mb-3" aria-label="Filter by tag">
+			<button class="btn btn-sm" :class="tagFilter === 'all' ? 'btn-primary' : 'btn-outline-secondary'" :aria-pressed="tagFilter === 'all'" @click="selectTag('all')">All ({{ rules.length }})</button>
+			<button class="btn btn-sm" :class="tagFilter === 'untagged' ? 'btn-primary' : 'btn-outline-secondary'" :aria-pressed="tagFilter === 'untagged'" @click="selectTag('untagged')">Untagged ({{ untaggedCount }})</button>
+			<button v-for="tag in tags" :key="tag.id" class="btn btn-sm"
+				:class="tagFilter === tag.id ? 'btn-primary' : 'btn-outline-secondary'" :aria-pressed="tagFilter === tag.id" @click="selectTag(tag.id)">
+				<span v-if="tag.color" class="badge rounded-pill me-1" :style="{backgroundColor: tag.color}">&nbsp;</span>{{ tag.name }} ({{ tag.rule_count }}) · {{ tagState(tag) }}
+			</button>
+			<button class="btn btn-sm btn-outline-primary" :disabled="busy" @click="editTag()">New tag</button>
+		</nav>
+
+		<div v-if="currentTag" class="card card-body mb-3">
+			<h3 class="h6 mb-1">{{ currentTag.name }} · {{ currentTag.enabled_count }} of {{ currentTag.rule_count }} enabled</h3>
+			<p v-if="currentTag.note" class="mb-1 text-break">{{ currentTag.note }}</p>
+			<p v-if="Object.keys(currentTag.targets).length" class="mb-2 small">
+				<span v-for="(up, target) in currentTag.targets" :key="target" class="me-3">{{ target }} ({{ up === null ? 'Unknown' : up ? 'Up' : 'Down' }})</span>
+			</p>
+			<div class="d-flex flex-wrap gap-2">
+				<button class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="editTag(currentTag)">Edit tag</button>
+				<button class="btn btn-sm btn-outline-secondary" :disabled="busy || currentTag.enabled_count === currentTag.rule_count" @click="changeTag('bulk', {id: currentTag.id, operation: 'enable', enabled: true})">Enable all</button>
+				<button class="btn btn-sm btn-outline-secondary" :disabled="busy || !currentTag.enabled_count" @click="changeTag('bulk', {id: currentTag.id, operation: 'enable', enabled: false})">Disable all</button>
+				<button class="btn btn-sm btn-outline-secondary" :disabled="busy || !currentTag.rule_count" @click="prepareTagOperation('target')">Change target</button>
+				<button class="btn btn-sm btn-outline-secondary" :disabled="busy || !currentTag.rule_count" @click="prepareTagOperation('scope')">Change scope</button>
+				<button class="btn btn-sm btn-outline-secondary" :disabled="busy || !currentTag.rule_count" @click="prepareTagOperation('move')">Move rules</button>
+				<button class="btn btn-sm btn-outline-danger" :disabled="busy || !currentTag.rule_count" @click="deleteTagRules">Delete all rules</button>
+				<button class="btn btn-sm btn-outline-danger" :disabled="busy" @click="prepareTagOperation('delete')">Delete tag</button>
+			</div>
+		</div>
+
+		<div v-if="tagError" class="alert alert-danger" role="alert">{{ tagError }}</div>
+		<form v-if="tagForm" class="card card-body mb-3" @submit.prevent="changeTag('save', {...tagForm, color: tagForm.color || null})">
+			<h3 class="h6">{{ tagForm.id ? 'Edit tag' : 'Create tag' }}</h3>
+			<div class="row g-2">
+				<label class="col-md-4">Name <input v-model.trim="tagForm.name" class="form-control" required maxlength="32" pattern="[A-Za-z0-9_\-]{1,32}"></label>
+				<label class="col-md-4">Color (optional) <input v-model.trim="tagForm.color" class="form-control" placeholder="#5865f2" maxlength="7" pattern="#[0-9A-Fa-f]{6}"></label>
+				<label class="col-md-4">Note (optional) <input v-model="tagForm.note" class="form-control" maxlength="1024"></label>
+			</div>
+			<div class="d-flex gap-2 mt-3">
+				<button class="btn btn-sm btn-primary" :disabled="busy">Save tag</button>
+				<button class="btn btn-sm btn-outline-secondary" type="button" @click="tagForm = null">Cancel</button>
+			</div>
+		</form>
+
+		<form v-if="tagOperation && currentTag" class="card card-body mb-3" @submit.prevent="submitTagOperation">
+			<label v-if="tagOperation.operation === 'target'">New target interface
+				<select v-model="tagOperation.target" class="form-select" required>
+					<option value="">Choose an interface</option>
+					<option v-for="name in Object.keys(interfaces).filter(name => !tagIngresses.includes(name))" :key="name" :value="name">{{ name }} ({{ interfaces[name].up ? 'Up' : 'Down' }})</option>
+				</select>
+			</label>
+			<label v-else-if="tagOperation.operation === 'move'">Move rules to
+				<select v-model="tagOperation.tag_id" class="form-select">
+					<option value="">Untagged</option>
+					<option v-for="tag in tags.filter(tag => tag.id !== currentTag.id)" :key="tag.id" :value="tag.id">{{ tag.name }}</option>
+				</select>
+			</label>
+			<template v-else-if="tagOperation.operation === 'scope'">
+				<label>New scope
+					<select v-model="tagOperation.scope" class="form-select">
+						<option value="all">All clients</option>
+						<option value="selected">Selected clients</option>
+					</select>
+				</label>
+				<template v-if="tagOperation.scope === 'selected'">
+					<fieldset v-for="ingress in tagIngresses" :key="ingress" class="mt-2">
+						<legend class="fs-6">{{ ingress }}</legend>
+						<label v-for="peer in Object.values(interfaces[ingress]?.peers ?? {})" :key="peer.id" class="d-block">
+							<input v-model="tagOperation.peersByIngress[ingress]" type="checkbox" class="form-check-input me-2" :value="peer.id">{{ peer.name }}
+						</label>
+					</fieldset>
+				</template>
+			</template>
+			<fieldset v-else>
+				<legend class="fs-6">Delete {{ currentTag.name }}</legend>
+				<label class="d-block"><input v-model="tagOperation.delete_rules" type="radio" class="form-check-input me-2" :value="false">Keep rules as Untagged</label>
+				<label class="d-block"><input v-model="tagOperation.delete_rules" type="radio" class="form-check-input me-2" :value="true">Delete the tag and all its rules</label>
+			</fieldset>
+			<div class="d-flex gap-2 mt-3">
+				<button class="btn btn-sm btn-primary" :disabled="busy || (tagOperation.scope === 'selected' && !tagIngresses.every(name => tagOperation.peersByIngress[name]?.length))">Apply</button>
+				<button class="btn btn-sm btn-outline-secondary" type="button" @click="tagOperation = null">Cancel</button>
+			</div>
+		</form>
+
+		<form v-if="form" class="card card-body mb-3" @submit.prevent="submitRule">
 			<h3 class="h5">{{ mode === 'import' ? 'Bulk import' : form.id ? 'Edit rule' : 'Add rule' }}</h3>
 			<div class="row g-3">
 				<label class="col-md-4">
@@ -179,6 +358,9 @@ onUnmounted(() => clearInterval(timer));
 					Destination IP or CIDR
 					<input v-model.trim="form.destination" class="form-control mt-1" required maxlength="43" placeholder="203.0.113.0/24">
 				</label>
+				<div class="col-12">
+					<SplitTunnelTagPicker v-model="tagSelection" v-model:draft="tagDraft" :tags="tags" />
+				</div>
 				<label class="col-12">
 					Note
 					<input v-model="form.note" class="form-control mt-1" maxlength="1024">
@@ -206,6 +388,7 @@ onUnmounted(() => clearInterval(timer));
 				<thead>
 					<tr>
 						<th scope="col">Destination</th>
+						<th scope="col">Tag</th>
 						<th scope="col">Client interface</th>
 						<th scope="col">Target interface</th>
 						<th scope="col">Scope</th>
@@ -217,6 +400,9 @@ onUnmounted(() => clearInterval(timer));
 				<tbody>
 					<tr v-for="rule in visibleRules" :key="rule.id">
 						<td class="font-monospace">{{ rule.destination }}</td>
+						<td><span class="badge bg-body-secondary text-body border">
+							<span v-if="tagMap[rule.tag_id]?.color" class="badge rounded-pill me-1" :style="{backgroundColor: tagMap[rule.tag_id].color}">&nbsp;</span>{{ tagMap[rule.tag_id]?.name ?? 'Untagged' }}
+						</span></td>
 						<td>{{ rule.ingress }}</td>
 						<td>{{ rule.target }} <small class="text-body-secondary">{{ rule.targetUp === undefined ? 'Unknown' : rule.targetUp ? 'Up' : 'Down' }}</small></td>
 						<td>{{ rule.scope === 'all' ? 'All clients' : `Selected clients (${rule.peers.length})` }}</td>

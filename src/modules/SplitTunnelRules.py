@@ -109,6 +109,20 @@ class SplitTunnelRules:
             db.Column("note", db.Text, nullable=False),
             db.Column("enabled", db.Boolean, nullable=False),
         )
+        self.tags = db.Table(
+            "SplitTunnelTags", metadata,
+            db.Column("id", db.String(36), primary_key=True),
+            db.Column("name", db.String(32), unique=True, nullable=False),
+            db.Column("color", db.String(7), nullable=True),
+            db.Column("note", db.Text, nullable=True),
+            db.Column("created_at", db.BigInteger, nullable=False),
+        )
+        self.tag_members = db.Table(
+            "SplitTunnelTagMembers", metadata,
+            db.Column("rule_id", db.String(36), db.ForeignKey(self.rules.c.id, ondelete="CASCADE"), primary_key=True),
+            db.Column("tag_id", db.String(36), db.ForeignKey(self.tags.c.id, ondelete="CASCADE"),
+                      index=True, nullable=False),
+        )
         metadata.create_all(self.engine)
         self.state_path = Path("db/wgdsplit")
         self.routing = SplitTunnelRouting(self.state_path)
@@ -123,8 +137,60 @@ class SplitTunnelRules:
             yield
 
     def rows(self, connection):
-        return [dict(row) for row in connection.execute(
-            self.rules.select().order_by(self.rules.c.ingress, self.rules.c.target, self.rules.c.id)
+        query = db.select(self.rules, self.tag_members.c.tag_id).outerjoin_from(
+            self.rules, self.tag_members, self.rules.c.id == self.tag_members.c.rule_id
+        ).order_by(self.rules.c.ingress, self.rules.c.target, self.rules.c.id)
+        return [dict(row) for row in connection.execute(query).mappings()]
+
+    @staticmethod
+    def tag_values(data):
+        if not isinstance(data, dict) or data.keys() - {"name", "color", "note"}:
+            raise RuleError("Provide tag name, color and note.")
+        name, color, note = data.get("name"), data.get("color"), data.get("note")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name):
+            raise RuleError("Tag names must contain 1–32 letters, digits, dashes or underscores.")
+        if color is not None and (not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color)):
+            raise RuleError("Tag color must be a six-digit hex color.")
+        if note is not None and (not isinstance(note, str) or len(note) > 1024):
+            raise RuleError("Tag note must contain at most 1024 characters.")
+        return {"name": name.lower(), "color": color.lower() if color else None, "note": note or None}
+
+    def tag(self, connection, tag_id):
+        if not isinstance(tag_id, str) or not re.fullmatch(r"[0-9a-f-]{36}", tag_id):
+            raise RuleError("Choose a valid tag.")
+        row = connection.execute(self.tags.select().where(self.tags.c.id == tag_id)).mappings().one_or_none()
+        if row is None:
+            raise RuleError("Tag does not exist.")
+        return row
+
+    def save_tag(self, connection, values, tag_id=None, reuse=False):
+        if tag_id is not None:
+            self.tag(connection, tag_id)
+        existing = connection.execute(self.tags.select().where(
+            self.tags.c.name == values["name"]
+        )).mappings().one_or_none()
+        if existing and existing["id"] != tag_id:
+            if reuse and all(existing[key] == value for key, value in values.items()):
+                return existing["id"]
+            raise RuleError("A tag with this name already exists.")
+        if tag_id is None:
+            tag_id = str(uuid.uuid4())
+            connection.execute(self.tags.insert().values(id=tag_id, created_at=int(time.time()), **values))
+        else:
+            connection.execute(self.tags.update().where(self.tags.c.id == tag_id).values(**values))
+        return tag_id
+
+    def get_tags(self, connection, rows, interfaces):
+        summaries = defaultdict(lambda: {"rule_count": 0, "enabled_count": 0, "targets": {}})
+        for row in rows:
+            summary = summaries[row["tag_id"]]
+            summary["rule_count"] += 1
+            summary["enabled_count"] += int(row["enabled"])
+            summary["targets"][row["target"]] = (
+                None if interfaces is None else bool(interfaces.get(row["target"], {}).get("up"))
+            )
+        return [{**tag, **summaries[tag["id"]]} for tag in connection.execute(
+            self.tags.select().order_by(self.tags.c.name)
         ).mappings()]
 
     def protected(self, addresses, endpoints):
@@ -318,7 +384,7 @@ class SplitTunnelRules:
         slots = {name: slot for slot, name in connection.execute(self.targets.select())}
         if not slots:
             return
-        rows = self.rows(connection)
+        rows = connection.execute(self.rules.select()).mappings().all()
         if any(row["enabled"] for row in rows):
             network = self.network_state(slots) if network is None else network
             active, sets, chains = self.desired(rows, slots, network)
@@ -352,7 +418,8 @@ class SplitTunnelRules:
             try:
                 interfaces, allowed, protected = self.network_state(slots)
             except (RuleError, RoutingError) as error:
-                return {"rules": rows, "interfaces": {}, "error": self.error or str(error)}
+                return {"rules": rows, "tags": self.get_tags(connection, rows, None),
+                        "interfaces": {}, "error": self.error or str(error)}
 
             source_families = defaultdict(set)
             for (ingress, peer), networks in allowed.items():
@@ -384,12 +451,14 @@ class SplitTunnelRules:
 
             options = {name: {key: info[key] for key in ("up", "managed", "peers")}
                        for name, info in sorted(interfaces.items())}
-            return {"rules": rows, "interfaces": options, "error": self.error}
+            return {"rules": rows, "tags": self.get_tags(connection, rows, interfaces),
+                    "interfaces": options, "error": self.error}
 
     def change(self, action, data):
         if not isinstance(data, dict):
             raise RuleError("Request body must be a JSON object.")
-        extra_fields = {"save": {"id", "destination"}, "import": {"destinations"},
+        extra_fields = {"save": {"id", "destination", "tag_id", "new_tag"},
+                        "import": {"destinations", "tag_id", "new_tag"},
                         "delete": {"id"}, "toggle": {"id", "enabled"}}
         fields = extra_fields[action] | (RULE_FIELDS if action in ("save", "import") else set())
         if data.keys() - fields:
@@ -403,22 +472,42 @@ class SplitTunnelRules:
                 # a partially applied change even if the rules transaction rolls back.
                 with self.engine.begin() as connection:
                     self.reserve_slot(connection, values["target"])
-            applying = False
-            try:
-                with self.engine.begin() as connection:
-                    self.update_rows(connection, action, data, values, networks)
-                    applying = True
-                    self.apply(connection, network)
-            except Exception:
-                if applying:
-                    try:
-                        with self.engine.begin() as connection:
-                            self.apply(connection)
-                    except Exception as error:
-                        self.error = str(error)
-                        logging.getLogger(__name__).exception("Split tunnel rollback failed")
-                raise
-            self.error = None
+            with self.routing_transaction(network) as connection:
+                self.update_rows(connection, action, data, values, networks)
+
+    @contextmanager
+    def routing_transaction(self, network=None):
+        applying = False
+        try:
+            with self.engine.begin() as connection:
+                yield connection
+                applying = True
+                self.apply(connection, network)
+        except Exception:
+            if applying:
+                try:
+                    with self.engine.begin() as connection:
+                        self.apply(connection)
+                except Exception as error:
+                    self.error = str(error)
+                    logging.getLogger(__name__).exception("Split tunnel rollback failed")
+            raise
+        self.error = None
+
+    @staticmethod
+    def validate_destination(value, protected):
+        net = destination(value)
+        if overlapping(net, protected[net.version]):
+            raise RuleError(f"{net} overlaps a protected address or network.")
+        return str(net)
+
+    def validate_tag_selection(self, connection, data):
+        if "new_tag" in data:
+            if "tag_id" in data:
+                raise RuleError("Choose an existing tag or create a tag.")
+            self.tag_values(data["new_tag"])
+        elif data.get("tag_id") is not None:
+            self.tag(connection, data["tag_id"])
 
     def prepare_change(self, connection, action, data):
         rule_id = data.get("id")
@@ -439,6 +528,7 @@ class SplitTunnelRules:
                 return None, None, None
             data = {**existing, "enabled": True}
 
+        self.validate_tag_selection(connection, data)
         targets = set(connection.execute(db.select(self.targets.c.name)).scalars())
         if isinstance(data.get("target"), str):
             targets.add(data["target"])
@@ -454,13 +544,7 @@ class SplitTunnelRules:
                 raise RuleError(f"Import between 1 and {MAX_IMPORT} IP addresses or CIDRs.")
         else:
             lines = [data.get("destination")]
-        networks = []
-        for line in lines:
-            net = destination(line)
-            if overlapping(net, protected[net.version]):
-                raise RuleError(f"{net} overlaps a protected address or network.")
-            networks.append(str(net))
-        return network, values, networks
+        return network, values, [self.validate_destination(line, protected) for line in lines]
 
     def reserve_slot(self, connection, target):
         slots = {name: slot for slot, name in connection.execute(self.targets.select())}
@@ -473,22 +557,136 @@ class SplitTunnelRules:
     def update_rows(self, connection, action, data, values, networks):
         rule_id = data.get("id")
         predicate = self.rules.c.id == rule_id
+        membership = self.tag_members.c.rule_id == rule_id
         if action == "delete":
+            connection.execute(self.tag_members.delete().where(membership))
             connection.execute(self.rules.delete().where(predicate))
-        elif action == "toggle" and not data["enabled"]:
+            return
+        if action == "toggle" and not data["enabled"]:
             connection.execute(self.rules.update().where(predicate).values(enabled=False))
-        elif rule_id is not None:
+            return
+        tag_id = data.get("tag_id")
+        if "new_tag" in data:
+            tag_id = self.save_tag(connection, self.tag_values(data["new_tag"]), reuse=True)
+        if rule_id is not None:
             connection.execute(self.rules.update().where(predicate).values(destination=networks[0], **values))
-        else:
-            existing_destinations = {row["destination"] for row in self.rows(connection)
-                                     if all(row[key] == value for key, value in values.items())}
-            new = [{"id": str(uuid.uuid4()), "destination": net, **values}
-                   for net in dict.fromkeys(networks) if net not in existing_destinations]
-            if new:
-                connection.execute(self.rules.insert(), new)
+            if "tag_id" in data or "new_tag" in data:
+                connection.execute(self.tag_members.delete().where(membership))
+                if tag_id is not None:
+                    connection.execute(self.tag_members.insert().values(rule_id=rule_id, tag_id=tag_id))
+            return
 
-    def export(self):
+        existing_destinations = {row["destination"] for row in self.rows(connection)
+                                 if row["tag_id"] == tag_id and all(row[key] == value for key, value in values.items())}
+        new = [{"id": str(uuid.uuid4()), "destination": net, **values}
+               for net in dict.fromkeys(networks) if net not in existing_destinations]
+        if new:
+            connection.execute(self.rules.insert(), new)
+            if tag_id is not None:
+                connection.execute(self.tag_members.insert(), [
+                    {"rule_id": row["id"], "tag_id": tag_id} for row in new
+                ])
+
+    def change_tag(self, action, data):
+        if not isinstance(data, dict):
+            raise RuleError("Request body must be a JSON object.")
+        if action == "save":
+            values = self.tag_values({key: value for key, value in data.items() if key != "id"})
+            with self.lock(), self.engine.begin() as connection:
+                return self.save_tag(connection, values, data.get("id"))
+
+        operations = {"enable": {"enabled"}, "target": {"target"}, "scope": {"scope", "peers_by_ingress"},
+                      "move": {"tag_id"}, "delete_rules": set(), "delete_tag": {"delete_rules"}}
+        operation = "delete_tag" if action == "delete" else data.get("operation")
+        if not isinstance(operation, str) or operation not in operations or (action == "bulk" and operation == "delete_tag"):
+            raise RuleError("Choose a tag operation.")
+        fields = {"id"} if action == "delete" else {"id", "operation"}
+        if data.keys() != fields | operations[operation]:
+            raise RuleError("Provide all settings for the tag operation.")
+        if operation in ("enable", "delete_tag") and type(data.get("enabled", data.get("delete_rules"))) is not bool:
+            raise RuleError("Provide a Boolean choice.")
+
+        tag_id = data["id"]
+        group = self.tag_members.c.tag_id == tag_id
+        members = db.select(self.tag_members.c.rule_id).where(group)
+        with self.lock():
+            with self.engine.connect() as connection:
+                self.tag(connection, tag_id)
+                if operation == "move":
+                    if data["tag_id"] is not None:
+                        self.tag(connection, data["tag_id"])
+                elif operation in ("enable", "target", "scope"):
+                    rows = connection.execute(self.rules.select().where(self.rules.c.id.in_(members))).mappings().all()
+
+            if operation == "move" or (operation == "delete_tag" and not data["delete_rules"]):
+                with self.engine.begin() as connection:
+                    if operation == "move" and data["tag_id"] is not None:
+                        if data["tag_id"] != tag_id:
+                            connection.execute(self.tag_members.update().where(group).values(tag_id=data["tag_id"]))
+                    else:
+                        connection.execute(self.tag_members.delete().where(group))
+                    if operation == "delete_tag":
+                        connection.execute(self.tags.delete().where(self.tags.c.id == tag_id))
+                return
+
+            if operation in ("delete_tag", "delete_rules"):
+                with self.routing_transaction() as connection:
+                    # Delete the associations explicitly for SQLite deployments without FK enforcement.
+                    ids = connection.scalars(members).all()
+                    connection.execute(self.tag_members.delete().where(group))
+                    for offset in range(0, len(ids), 400):
+                        connection.execute(self.rules.delete().where(self.rules.c.id.in_(ids[offset:offset + 400])))
+                    if operation == "delete_tag":
+                        connection.execute(self.tags.delete().where(self.tags.c.id == tag_id))
+                return
+
+            changes, network = self.prepare_tag_rule_changes(operation, data, rows)
+            if not changes:
+                return
+            if operation == "target":
+                with self.engine.begin() as connection:
+                    self.reserve_slot(connection, data["target"])
+            with self.routing_transaction(network) as connection:
+                connection.execute(self.rules.update().where(self.rules.c.id == db.bindparam("rule_id")),
+                                   changes)
+
+    def prepare_tag_rule_changes(self, operation, data, rows):
+        if operation == "enable" and not data["enabled"]:
+            return [{"rule_id": row["id"], "enabled": False} for row in rows if row["enabled"]], None
+        if operation == "scope":
+            scope, peers = data["scope"], data["peers_by_ingress"]
+            expected = {row["ingress"] for row in rows} if scope == "selected" else set()
+            if scope not in ("all", "selected") or not isinstance(peers, dict) or peers.keys() != expected:
+                raise RuleError("Select clients for every client interface in the tag.")
+        if operation == "target" and (not isinstance(data["target"], str) or not INTERFACE.fullmatch(data["target"])):
+            raise RuleError("Choose a valid target interface.")
         with self.engine.connect() as connection:
-            rows = self.rows(connection)
+            slots = set(connection.scalars(db.select(self.targets.c.name)))
+        if operation == "target":
+            slots.add(data["target"])
+        network = self.network_state(slots)
+        interfaces, _, protected = network
+        if operation == "target" and data["target"] not in interfaces:
+            raise RuleError("Choose an existing WireGuard target interface.")
+        changes = []
+        for row in rows:
+            if operation == "scope":
+                patch = {"scope": scope, "peers": peers.get(row["ingress"], [])}
+            else:
+                key = "enabled" if operation == "enable" else "target"
+                patch = {key: data[key]}
+            values = self.validate({**row, **patch}, interfaces)
+            if any(row[key] != values[key] for key in patch):
+                self.validate_destination(row["destination"], protected)
+                changes.append({"rule_id": row["id"], **{key: values[key] for key in patch}})
+        return changes, network
+
+    def export(self, tag_id=None):
+        with self.engine.connect() as connection:
+            if tag_id not in (None, "untagged"):
+                self.tag(connection, tag_id)
+            names = dict(connection.execute(db.select(self.tags.c.id, self.tags.c.name)).all())
+            rows = [{**row, "tag_name": names.get(row["tag_id"])} for row in self.rows(connection)
+                    if tag_id is None or (row["tag_id"] or "untagged") == tag_id]
         destinations = "".join(f"{net}\n" for net in dict.fromkeys(row["destination"] for row in rows))
         return {"rules": rows, "destinations": destinations}
