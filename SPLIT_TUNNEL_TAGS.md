@@ -6,6 +6,8 @@ In **Split Tunnel Rules**, choose **New tag** or create a tag directly from the 
 
 A tag groups rules for bulk actions. Each rule still stores its own enabled state, target and scope. For a selected-clients scope across more than one client interface, choose at least one peer on each interface. Deleting a tag offers a choice to keep its rules as Untagged or delete them. **Delete all rules** leaves the tag available for later use.
 
+Use **Select tags** to delete several tags at once. Choose whether to keep their rules as Untagged or delete the rules too, then confirm **Delete selected**.
+
 Tag creation and bulk import are committed in the same transaction. The existing split tunnel compiler groups rules by their routing properties, and real routing changes use the existing incremental reconciliation. Renaming, recoloring, moving rules between tags, and deleting a tag while keeping its rules affect group membership only. A matching enabled rule in another tag or in Untagged can still route traffic through a tunnel after a tag is disabled. A routing change that changes a connection's egress or NAT address can require the application to reconnect.
 
 ## API and verification
@@ -32,7 +34,7 @@ curl -fsS -H "wg-dashboard-apikey: $WGD_API_KEY" -H 'Content-Type: application/j
   "$WGD_URL/api/splitTunnelTags/bulk"
 ```
 
-For rule save and import, send optional `tag_id` or `new_tag` alongside the existing fields. Use `tag_id: null` for Untagged. The collector inherits the selected existing rule's tag unless the request picks a tag explicitly. The bulk operations are `enable`, `target`, `scope`, `move`, and `delete_rules`. For `scope`, send `scope` and `peers_by_ingress`, with an empty map for `all`. To delete a tag use `POST /api/splitTunnelTags/delete` with its `id` and Boolean `delete_rules`.
+For rule save and import, send optional `tag_id` or `new_tag` alongside the existing fields. Use `tag_id: null` for Untagged. The collector inherits the selected existing rule's tag unless the request picks a tag explicitly. The bulk operations are `enable`, `target`, `scope`, `move`, and `delete_rules`. For `scope`, send `scope` and `peers_by_ingress`, with an empty map for `all`. Use `POST /api/splitTunnelTags/delete` with an `id` for one tag or an `ids` array for several tags. Pass Boolean `delete_rules` to decide whether to delete their rules.
 
 Create a tagged rule for a test destination, then compare the classifier and policy rules with the tag enabled and disabled. On Docker, run the commands inside the WGDashboard network namespace.
 

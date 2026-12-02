@@ -13,6 +13,9 @@ const tagFilter = ref("all");
 const tagForm = ref(null);
 const tagOperation = ref(null);
 const tagError = ref("");
+const selectingTags = ref(false);
+const selectedTagIds = ref([]);
+const deleteSelectedRules = ref(false);
 const tagSelection = ref("");
 const tagDraft = ref({});
 const interfaces = ref({});
@@ -38,6 +41,9 @@ const clients = computed(() => {
 const targets = computed(() => Object.keys(interfaces.value).filter(name => name !== form.value?.ingress));
 const tagMap = computed(() => Object.fromEntries(tags.value.map(tag => [tag.id, tag])));
 const currentTag = computed(() => tagMap.value[tagFilter.value]);
+const selectedTagRuleCount = computed(() => selectedTagIds.value.reduce(
+	(count, id) => count + (tagMap.value[id]?.rule_count ?? 0), 0
+));
 const untaggedCount = computed(() => rules.value.filter(rule => !rule.tag_id).length);
 const tagIngresses = computed(() => [...new Set(rules.value.filter(rule => rule.tag_id === tagFilter.value)
 	.map(rule => rule.ingress))].sort());
@@ -62,6 +68,7 @@ async function refresh() {
 			}
 			rules.value = result.data.rules;
 			tags.value = result.data.tags ?? [];
+			selectedTagIds.value = selectedTagIds.value.filter(id => tagMap.value[id]);
 			if (!["all", "untagged"].includes(tagFilter.value) && !tagMap.value[tagFilter.value]) {
 				tagFilter.value = "all";
 				tagOperation.value = null;
@@ -127,6 +134,7 @@ function submitRule() {
 
 function selectTag(id) {
 	tagFilter.value = id;
+	selectingTags.value = false;
 	tagOperation.value = null;
 	tagForm.value = null;
 	tagError.value = "";
@@ -134,12 +142,14 @@ function selectTag(id) {
 }
 
 function editTag(tag) {
+	selectingTags.value = false;
 	tagOperation.value = null;
 	tagError.value = "";
 	tagForm.value = {...(tag ? {id: tag.id} : {}), name: tag?.name ?? "", color: tag?.color ?? "", note: tag?.note ?? ""};
 }
 
 function prepareTagOperation(operation) {
+	selectingTags.value = false;
 	tagForm.value = null;
 	tagError.value = "";
 	tagOperation.value = operation === "delete"
@@ -158,10 +168,35 @@ async function changeTag(action, data) {
 			}
 			tagForm.value = null;
 			tagOperation.value = null;
+			if (action === "delete" && Array.isArray(data.ids)) {
+				selectingTags.value = false;
+				selectedTagIds.value = [];
+			}
 		});
 		await refresh();
 	} finally {
 		busy.value = false;
+	}
+}
+
+function startTagSelection() {
+	tagForm.value = null;
+	tagOperation.value = null;
+	tagError.value = "";
+	selectedTagIds.value = [];
+	deleteSelectedRules.value = false;
+	selectingTags.value = true;
+}
+
+function deleteSelectedTags() {
+	const ids = [...selectedTagIds.value];
+	if (!ids.length || busy.value) return;
+	const delete_rules = deleteSelectedRules.value;
+	const detail = delete_rules
+		? `Their ${selectedTagRuleCount.value} rules will also be deleted.`
+		: "Their rules will become Untagged.";
+	if (window.confirm(`Delete ${ids.length} selected tags? ${detail}`)) {
+		return changeTag("delete", {ids, delete_rules});
 	}
 }
 
@@ -239,7 +274,34 @@ onUnmounted(() => clearInterval(timer));
 				<span v-if="tag.color" class="badge rounded-pill me-1" :style="{backgroundColor: tag.color}">&nbsp;</span>{{ tag.name }} ({{ tag.rule_count }}) · {{ tagState(tag) }}
 			</button>
 			<button class="btn btn-sm btn-outline-primary" :disabled="busy" @click="editTag()">New tag</button>
+			<button v-if="tags.length && !selectingTags" class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="startTagSelection">Select tags</button>
 		</nav>
+
+		<form v-if="selectingTags" class="card card-body mb-3" @submit.prevent="deleteSelectedTags">
+			<fieldset :disabled="busy">
+				<legend class="h6">Select tags to delete</legend>
+				<label class="d-block mb-2">
+					<input type="checkbox" class="form-check-input me-2" :disabled="!tags.length"
+						:checked="tags.length > 0 && selectedTagIds.length === tags.length"
+						@change="selectedTagIds = $event.target.checked ? tags.map(tag => tag.id) : []">
+					Select all
+				</label>
+				<div class="border rounded p-2 mb-3 overflow-auto" style="max-height: 12rem">
+					<label v-for="tag in tags" :key="tag.id" class="d-block py-1">
+						<input v-model="selectedTagIds" type="checkbox" class="form-check-input me-2" :value="tag.id">
+						<span v-if="tag.color" class="badge rounded-pill me-1" :style="{backgroundColor: tag.color}">&nbsp;</span>{{ tag.name }} ({{ tag.rule_count }})
+					</label>
+				</div>
+				<label class="d-block"><input v-model="deleteSelectedRules" type="radio" class="form-check-input me-2" :value="false">Keep rules as Untagged</label>
+				<label class="d-block"><input v-model="deleteSelectedRules" type="radio" class="form-check-input me-2" :value="true">Delete the selected tags and their rules</label>
+				<div class="d-flex gap-2 mt-3">
+					<button class="btn btn-sm btn-danger" type="submit" :disabled="!selectedTagIds.length">
+						Delete selected ({{ selectedTagIds.length }})
+					</button>
+					<button class="btn btn-sm btn-outline-secondary" type="button" @click="selectingTags = false">Cancel</button>
+				</div>
+			</fieldset>
+		</form>
 
 		<div v-if="currentTag" class="card card-body mb-3">
 			<h3 class="h6 mb-1">{{ currentTag.name }} · {{ currentTag.enabled_count }} of {{ currentTag.rule_count }} enabled</h3>

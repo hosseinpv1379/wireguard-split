@@ -594,16 +594,17 @@ class SplitTunnelRules:
             values = self.tag_values({key: value for key, value in data.items() if key != "id"})
             with self.lock(), self.engine.begin() as connection:
                 return self.save_tag(connection, values, data.get("id"))
+        if action == "delete":
+            return self.delete_tags(data)
 
         operations = {"enable": {"enabled"}, "target": {"target"}, "scope": {"scope", "peers_by_ingress"},
-                      "move": {"tag_id"}, "delete_rules": set(), "delete_tag": {"delete_rules"}}
-        operation = "delete_tag" if action == "delete" else data.get("operation")
-        if not isinstance(operation, str) or operation not in operations or (action == "bulk" and operation == "delete_tag"):
+                      "move": {"tag_id"}, "delete_rules": set()}
+        operation = data.get("operation")
+        if not isinstance(operation, str) or operation not in operations:
             raise RuleError("Choose a tag operation.")
-        fields = {"id"} if action == "delete" else {"id", "operation"}
-        if data.keys() != fields | operations[operation]:
+        if data.keys() != {"id", "operation"} | operations[operation]:
             raise RuleError("Provide all settings for the tag operation.")
-        if operation in ("enable", "delete_tag") and type(data.get("enabled", data.get("delete_rules"))) is not bool:
+        if operation == "enable" and type(data["enabled"]) is not bool:
             raise RuleError("Provide a Boolean choice.")
 
         tag_id = data["id"]
@@ -618,26 +619,18 @@ class SplitTunnelRules:
                 elif operation in ("enable", "target", "scope"):
                     rows = connection.execute(self.rules.select().where(self.rules.c.id.in_(members))).mappings().all()
 
-            if operation == "move" or (operation == "delete_tag" and not data["delete_rules"]):
+            if operation == "move":
                 with self.engine.begin() as connection:
-                    if operation == "move" and data["tag_id"] is not None:
+                    if data["tag_id"] is not None:
                         if data["tag_id"] != tag_id:
                             connection.execute(self.tag_members.update().where(group).values(tag_id=data["tag_id"]))
                     else:
                         connection.execute(self.tag_members.delete().where(group))
-                    if operation == "delete_tag":
-                        connection.execute(self.tags.delete().where(self.tags.c.id == tag_id))
                 return
 
-            if operation in ("delete_tag", "delete_rules"):
+            if operation == "delete_rules":
                 with self.routing_transaction() as connection:
-                    # Delete the associations explicitly for SQLite deployments without FK enforcement.
-                    ids = connection.scalars(members).all()
-                    connection.execute(self.tag_members.delete().where(group))
-                    for offset in range(0, len(ids), 400):
-                        connection.execute(self.rules.delete().where(self.rules.c.id.in_(ids[offset:offset + 400])))
-                    if operation == "delete_tag":
-                        connection.execute(self.tags.delete().where(self.tags.c.id == tag_id))
+                    self.remove_tag_members(connection, group, delete_rules=True)
                 return
 
             changes, network = self.prepare_tag_rule_changes(operation, data, rows)
@@ -649,6 +642,37 @@ class SplitTunnelRules:
             with self.routing_transaction(network) as connection:
                 connection.execute(self.rules.update().where(self.rules.c.id == db.bindparam("rule_id")),
                                    changes)
+
+    def remove_tag_members(self, connection, group, delete_rules):
+        # SQLite deployments may run with foreign key enforcement disabled.
+        ids = connection.scalars(db.select(self.tag_members.c.rule_id).where(group)).all() if delete_rules else []
+        connection.execute(self.tag_members.delete().where(group))
+        for offset in range(0, len(ids), 400):
+            connection.execute(self.rules.delete().where(self.rules.c.id.in_(ids[offset:offset + 400])))
+
+    def delete_tags(self, data):
+        if data.keys() == {"id", "delete_rules"}:
+            ids = [data["id"]]
+        elif data.keys() == {"ids", "delete_rules"}:
+            ids = data["ids"]
+        else:
+            raise RuleError("Choose the tags to delete and what to do with their rules.")
+        if not isinstance(ids, list) or not ids or any(
+                not isinstance(tag_id, str) or not re.fullmatch(r"[0-9a-f-]{36}", tag_id) for tag_id in ids):
+            raise RuleError("Choose one or more valid tags.")
+        if type(data["delete_rules"]) is not bool:
+            raise RuleError("Provide a Boolean choice.")
+        ids = list(dict.fromkeys(ids))
+        transaction = self.routing_transaction if data["delete_rules"] else self.engine.begin
+        with self.lock(), transaction() as connection:
+            for offset in range(0, len(ids), 400):
+                group_ids = ids[offset:offset + 400]
+                matching_tags = self.tags.c.id.in_(group_ids)
+                found = connection.scalars(db.select(self.tags.c.id).where(matching_tags)).all()
+                if len(found) != len(group_ids):
+                    raise RuleError("One or more selected tags no longer exist.")
+                self.remove_tag_members(connection, self.tag_members.c.tag_id.in_(group_ids), data["delete_rules"])
+                connection.execute(self.tags.delete().where(matching_tags))
 
     def prepare_tag_rule_changes(self, operation, data, rows):
         if operation == "enable" and not data["enabled"]:
