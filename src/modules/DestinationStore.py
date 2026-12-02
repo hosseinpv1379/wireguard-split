@@ -1,0 +1,293 @@
+"""SQLAlchemy migration, retention, and queries for collected destinations."""
+
+import hashlib
+import ipaddress
+import json
+import time
+import uuid
+from collections import defaultdict
+
+import sqlalchemy as db
+from sqlalchemy.dialects import mysql, postgresql, sqlite
+
+from .SplitTunnelRules import RuleError, destination, overlapping
+
+
+DEFAULTS = {"enabled": False, "hours": 0, "flushSeconds": 30, "retentionDays": 7,
+            "maxRows": 20000, "excluded": [], "enrich": False}
+COUNTERS = ("connections", "bytes_up", "bytes_down", "packets_up", "packets_down")
+PROTOCOLS = ("tcp", "udp", "icmp")
+BATCH_SIZE = 2048
+
+
+def integer(value, low, high, label):
+    if type(value) is not int or not low <= value <= high:
+        raise RuleError(f"{label} must be an integer between {low} and {high}.")
+    return value
+
+
+def row_key(ingress, peer, address, protocol, port):
+    value = json.dumps([ingress, peer, address, protocol, port])
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class DestinationStore:
+    def __init__(self, split, migrate=True):
+        self.split = split
+        self.engine = split.engine
+        self.metadata = db.MetaData()
+        self.control = db.Table(
+            "DestinationCollectorSettings", self.metadata,
+            db.Column("id", db.Integer, primary_key=True),
+            db.Column("options", db.JSON, nullable=False),
+            db.Column("expires", db.BigInteger, nullable=False),
+            db.Column("generation", db.String(36), nullable=False),
+        )
+        self.entries = db.Table(
+            "CollectedDestinations", self.metadata,
+            db.Column("key", db.String(64), primary_key=True),
+            db.Column("ingress", db.String(15), nullable=False),
+            db.Column("peer", db.String(64), nullable=False),
+            db.Column("source", db.String(39), nullable=False),
+            db.Column("destination", db.String(39), nullable=False),
+            db.Column("protocol", db.String(4), nullable=False),
+            db.Column("port", db.Integer, nullable=False),
+            db.Column("first_seen", db.BigInteger, nullable=False),
+            db.Column("last_seen", db.BigInteger, nullable=False),
+            db.Column("path", db.String(15), nullable=False),
+            *(db.Column(name, db.BigInteger, nullable=False) for name in COUNTERS),
+        )
+        db.Index("ix_collected_last_seen", self.entries.c.last_seen)
+        db.Index("ix_collected_peer_seen", self.entries.c.ingress, self.entries.c.peer, self.entries.c.last_seen)
+        db.Index("ix_collected_destination", self.entries.c.destination, self.entries.c.protocol, self.entries.c.port)
+        if not migrate:
+            return
+        self.metadata.create_all(self.engine)
+        try:
+            with self.engine.begin() as connection:
+                if connection.execute(self.control.select()).first() is None:
+                    connection.execute(self.control.insert().values(
+                        id=1, options=DEFAULTS, expires=0, generation=str(uuid.uuid4())))
+        except db.exc.IntegrityError:
+            # One web worker may have initialized the singleton concurrently.
+            with self.engine.connect() as connection:
+                connection.execute(self.control.select()).one()
+
+    def settings(self, connection=None):
+        if connection is None:
+            with self.engine.connect() as connection:
+                return self.settings(connection)
+        row = connection.execute(self.control.select().where(self.control.c.id == 1)).mappings().one()
+        return {**DEFAULTS, **row["options"], "expires": row["expires"], "generation": row["generation"]}
+
+    def locked_settings(self, connection):
+        # A write lock serializes changes with flushes on SQLite as well as server databases.
+        connection.execute(self.control.update().where(self.control.c.id == 1).
+                           values(generation=self.control.c.generation))
+        return self.settings(connection)
+
+    def clients(self):
+        return [{"ingress": name, "peer": peer.id, "name": peer.name or peer.id}
+                for name, config in self.split.configurations.copy().items()
+                for peer in config.Peers]
+
+    def configure(self, options):
+        if not isinstance(options, dict) or set(options) != DEFAULTS.keys():
+            raise RuleError("Provide the collector settings.")
+        if type(options["enabled"]) is not bool or type(options["enrich"]) is not bool:
+            raise RuleError("Invalid collector switch.")
+        integer(options["flushSeconds"], 5, 600, "Flush interval")
+        integer(options["retentionDays"], 1, 90, "Retention")
+        integer(options["maxRows"], 100, 50000, "Row limit")
+        integer(options["hours"], 0, 720, "Collection hours")
+        valid = {(row["ingress"], row["peer"]) for row in self.clients()}
+        excluded = options["excluded"]
+        if not isinstance(excluded, list) or len(excluded) > 50000 or any(
+                not isinstance(item, list) or len(item) != 2 or not all(isinstance(part, str) for part in item)
+                for item in excluded):
+            raise RuleError("An excluded client does not exist.")
+        options = {**options, "excluded": sorted({tuple(item) for item in excluded})}
+        with self.engine.begin() as connection:
+            previous = self.locked_settings(connection)
+            saved_exclusions = {tuple(item) for item in previous["excluded"]}
+            if set(options["excluded"]) - valid - saved_exclusions:
+                raise RuleError("An excluded client does not exist.")
+            expires = previous["expires"]
+            if not options["enabled"] or not options["hours"]:
+                expires = 0
+            elif not previous["enabled"] or previous["hours"] != options["hours"] or expires <= time.time():
+                expires = int(time.time()) + 3600 * options["hours"]
+            generation = previous["generation"] if (
+                previous["enabled"] == options["enabled"] and
+                saved_exclusions == set(options["excluded"])
+            ) else str(uuid.uuid4())
+            connection.execute(self.control.update().where(self.control.c.id == 1).
+                               values(options={**options, "_lastBatch": previous.get("_lastBatch")},
+                                      expires=expires, generation=generation))
+
+    def expire(self, generation):
+        with self.engine.begin() as connection:
+            settings = self.locked_settings(connection)
+            if (settings["generation"] == generation and settings["enabled"]
+                    and settings["expires"] and settings["expires"] <= time.time()):
+                values = {key: settings[key] for key in DEFAULTS}
+                connection.execute(self.control.update().where(self.control.c.id == 1).values(
+                    options={**values, "enabled": False}, expires=0, generation=str(uuid.uuid4())))
+
+    def delete_all(self):
+        with self.engine.begin() as connection:
+            self.locked_settings(connection)
+            connection.execute(self.control.update().where(self.control.c.id == 1).
+                               values(generation=str(uuid.uuid4())))
+            connection.execute(self.entries.delete())
+
+    def upsert(self, connection, rows):
+        table = self.entries
+        backend = connection.dialect.name
+        if backend == "mysql":
+            insert = mysql.insert(table)
+            incoming = insert.inserted
+        else:
+            insert = (postgresql if backend == "postgresql" else sqlite).insert(table)
+            incoming = insert.excluded
+        earlier, later = (db.func.min, db.func.max) if backend == "sqlite" else (db.func.least, db.func.greatest)
+        newer = incoming.last_seen >= table.c.last_seen
+        changes = {name: table.c[name] + incoming[name] for name in COUNTERS}
+        changes.update(first_seen=earlier(table.c.first_seen, incoming.first_seen),
+                       last_seen=later(table.c.last_seen, incoming.last_seen),
+                       source=db.case((newer, incoming.source), else_=table.c.source),
+                       path=db.case((newer, incoming.path), else_=table.c.path))
+        statement = (insert.on_duplicate_key_update(**changes) if backend == "mysql" else
+                     insert.on_conflict_do_update(index_elements=[table.c.key], set_=changes))
+        connection.execute(statement, rows)
+
+    def flush(self, generation, rows, cleanup=True, expired=False, batch_id=None):
+        table = self.entries
+        with self.engine.begin() as connection:
+            settings = self.locked_settings(connection)
+            accepted = (settings["enabled"] and generation == settings["generation"] and
+                        (expired or not settings["expires"] or settings["expires"] > time.time()))
+            if accepted and rows and (not batch_id or batch_id != settings.get("_lastBatch")):
+                excluded = {tuple(item) for item in settings["excluded"]}
+                allowed = [row for row in rows if (row["ingress"], row["peer"]) not in excluded
+                           and (not settings["expires"] or row["last_seen"] < settings["expires"])]
+                if allowed:
+                    self.upsert(connection, allowed)
+                    if batch_id:
+                        options = {key: settings[key] for key in DEFAULTS}
+                        connection.execute(self.control.update().where(self.control.c.id == 1).
+                                           values(options={**options, "_lastBatch": batch_id}))
+            if cleanup:
+                threshold = int(time.time()) - 86400 * settings["retentionDays"]
+                connection.execute(table.delete().where(table.c.last_seen < threshold))
+                count = connection.scalar(db.select(db.func.count()).select_from(table))
+                excess = count - settings["maxRows"]
+                # Delete in small joined-independent batches for SQLite parameter limits and MySQL portability.
+                while excess > 0:
+                    keys = connection.scalars(db.select(table.c.key).order_by(
+                        table.c.last_seen, table.c.bytes_up + table.c.bytes_down, table.c.key
+                    ).limit(min(excess, 400))).all()
+                    connection.execute(table.delete().where(table.c.key.in_(keys)))
+                    excess -= len(keys)
+        return accepted
+
+    def info(self):
+        with self.engine.connect() as connection:
+            count = connection.scalar(db.select(db.func.count()).select_from(self.entries))
+            size = None
+            if connection.dialect.name == "sqlite":
+                try:
+                    size = connection.scalar(db.text(
+                        "SELECT sum(pgsize) FROM dbstat WHERE name = 'CollectedDestinations'"
+                        " OR name LIKE 'ix_collected_%' OR name = 'sqlite_autoindex_CollectedDestinations_1'"
+                    ))
+                except db.exc.DatabaseError:
+                    pass
+        return {"rows": count, "sizeBytes": size if size is not None else count * 500,
+                "sizeEstimated": size is None}
+
+    def results(self, filters):
+        if not isinstance(filters, dict):
+            raise RuleError("Provide a filter object.")
+        group = filters.get("group", "ip")
+        sort = filters.get("sort", "traffic")
+        protocol = filters.get("protocol", "")
+        if group not in ("ip", "24", "16") or sort not in ("traffic", "connections", "last_seen"):
+            raise RuleError("Invalid grouping or sorting.")
+        if protocol not in ("", *PROTOCOLS):
+            raise RuleError("Invalid protocol.")
+        min_traffic = integer(filters.get("minTraffic", 0), 0, 2**53 - 1, "Minimum traffic")
+        min_connections = integer(filters.get("minConnections", 0), 0, 2**53 - 1, "Minimum connections")
+        recent = integer(filters.get("recentHours", 0), 0, 2160, "Time range")
+        uncovered = filters.get("uncovered", False)
+        if type(uncovered) is not bool:
+            raise RuleError("Invalid uncovered filter.")
+        table = self.entries
+        query = table.select()
+        if protocol:
+            query = query.where(table.c.protocol == protocol)
+        if filters.get("port") is not None:
+            query = query.where(table.c.port == integer(filters["port"], 0, 65535, "Port"))
+        if recent:
+            query = query.where(table.c.last_seen >= int(time.time()) - recent * 3600)
+        start = integer(filters.get("from", 0), 0, 2**53 - 1, "Start time")
+        end = integer(filters.get("until", 0), 0, 2**53 - 1, "End time")
+        if start and end and start > end:
+            raise RuleError("The start time must be earlier than the end time.")
+        if start:
+            query = query.where(table.c.last_seen >= start)
+        if end:
+            query = query.where(table.c.last_seen <= end)
+        client = filters.get("client")
+        if client:
+            if not isinstance(client, list) or len(client) != 2 or any(not isinstance(item, str) or len(item) > 64 for item in client):
+                raise RuleError("Invalid client filter.")
+            query = query.where(table.c.ingress == client[0], table.c.peer == client[1])
+
+        groups = {}
+        with self.engine.connect() as connection:
+            rule_index = self.coverage(connection) if uncovered else {}
+            for row in connection.execute(query).mappings():
+                address = ipaddress.ip_address(row["destination"])
+                if uncovered:
+                    net = destination(row["destination"])
+                    if any(overlapping(net, networks)
+                           for peer in ("", row["peer"])
+                           for networks in rule_index.get((row["ingress"], peer, net.version), ())):
+                        continue
+                target = str(address)
+                if group != "ip" and address.version == 4:
+                    target = str(ipaddress.ip_network((address, int(group)), strict=False))
+                key = (target, row["protocol"], row["port"])
+                if key not in groups:
+                    groups[key] = {"destination": target, "protocol": row["protocol"], "port": row["port"],
+                                   "first_seen": row["first_seen"], "last_seen": row["last_seen"],
+                                   "clients": set(), "paths": set(), **dict.fromkeys(COUNTERS, 0)}
+                result = groups[key]
+                result["first_seen"] = min(result["first_seen"], row["first_seen"])
+                result["last_seen"] = max(result["last_seen"], row["last_seen"])
+                result["clients"].add((row["ingress"], row["peer"]))
+                result["paths"].add(row["path"])
+                for name in COUNTERS:
+                    result[name] += row[name]
+
+        output = []
+        for result in groups.values():
+            result["traffic"] = result["bytes_up"] + result["bytes_down"]
+            if result["traffic"] >= min_traffic and result["connections"] >= min_connections:
+                output.append({**result, "clients": len(result["clients"]), "paths": sorted(result["paths"])})
+        return sorted(output, key=lambda row: (-row[sort], row["destination"], row["protocol"], row["port"]))
+
+    def coverage(self, connection):
+        grouped = defaultdict(set)
+        for row in self.split.rows(connection):
+            if row["enabled"]:
+                net = destination(row["destination"])
+                peers = ("",) if row["scope"] == "all" else tuple(row["peers"])
+                grouped[row["ingress"], peers, net.version].add(net)
+        index = defaultdict(list)
+        for (ingress, peers, version), networks in grouped.items():
+            collapsed = tuple(ipaddress.collapse_addresses(networks))
+            for peer in peers:
+                index[ingress, peer, version].append(collapsed)
+        return index
