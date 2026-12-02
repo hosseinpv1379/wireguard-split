@@ -18,12 +18,7 @@ For more details on the source-code specific to this Docker image, refer to the 
 />
 <br>
 
-To get the container running you either pull the pre-made image from a remote repository, there are 2 official options.<br>
-
-- ghcr.io/wgdashboard/wgdashboard:<tag>
-- docker.io/donaldzou/wgdashboard:<tag>
-
-> tags should be either: latest, main, <version>, <branch-name> (if built) or <commit-sha>.
+Pull this fork from GitHub Container Registry at `ghcr.io/hosseinpv1379/wireguard-split:latest`. The GitHub Actions workflow publishes Linux images for `amd64` and `arm64`.
 
 From there either use the environment variables described below as parameters or use the Docker Compose file: `compose.yaml`.<br>
 Be careful, the default generated WireGuard configuration file uses port 51820/udp. So make sure to use this port if you want to use it out of the box.<br>
@@ -33,9 +28,7 @@ Otherwise edit the configuration file in WGDashboard under `Configuration Settin
 
 # WGDashboard: 🐳 Docker Deployment Guide
 
-To run the container, you can either pull the image from the Github Container Registry (ghcr.io), Docker Hub (docker.io) or build it yourself. The image is available at:
-
-> `docker.io` is in most cases automatically resolved by the Docker application. Therefor you can ofter specify: `donaldzou/wgdashboard:latest`
+Use the fork image below or build it locally with the repository Dockerfile. See the [split tunneling guide](../SPLIT_TUNNEL.md) for outbound tunnel setup.
 
 ### 🔧 Quick Docker Run Command
 
@@ -48,7 +41,8 @@ docker run -d \
   -p 10086:10086/tcp \
   -p 51820:51820/udp \
   --cap-add NET_ADMIN \
-  ghcr.io/wgdashboard/wgdashboard:latest
+  --sysctl net.ipv4.ip_forward=1 \
+  ghcr.io/hosseinpv1379/wireguard-split:latest
 ```
 
 > ⚠️ The default WireGuard port is `51820/udp`. If you change this, update the `/etc/wireguard/wg0.conf` accordingly.
@@ -62,7 +56,7 @@ You can also use Docker Compose for easier configuration:
 ```yaml
 services:
   wgdashboard:
-    image: ghcr.io/wgdashboard/wgdashboard:latest
+    image: ghcr.io/hosseinpv1379/wireguard-split:latest
     restart: unless-stopped
     container_name: wgdashboard
     ports:
@@ -76,6 +70,8 @@ services:
 
     cap_add:
       - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: "1"
 
 volumes:
   aconf:
@@ -237,7 +233,7 @@ Create a `docker/compose-local.yaml` alongside the existing `compose.yaml`:
 ```yaml
 services:
   wgdashboard:
-    image: ghcr.io/wgdashboard/wgdashboard:latest
+    image: ghcr.io/hosseinpv1379/wireguard-split:latest
     restart: unless-stopped
     container_name: wgdashboard
 
@@ -256,6 +252,8 @@ services:
 
     cap_add:
       - NET_ADMIN
+    sysctls:
+      net.ipv4.ip_forward: "1"
 
 volumes:
   aconf:

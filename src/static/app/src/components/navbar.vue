@@ -91,6 +91,12 @@ export default {
 						</RouterLink>
 					</li>
 					<li class="nav-item">
+						<RouterLink to="/split_tunnel_rules" class="nav-link rounded-3" active-class="active">
+							<i class="bi bi-signpost-split me-2"></i>
+							<LocaleText t="Split Tunnel Rules"></LocaleText>
+						</RouterLink>
+					</li>
+					<li class="nav-item">
 						<RouterLink class="nav-link rounded-3" to="/webhooks"
 									active-class="active">
 							<i class="bi bi-postcard me-2"></i>

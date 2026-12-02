@@ -98,6 +98,14 @@ const router = createRouter({
 					}
 				},
 				{
+				name: "Split Tunnel Rules",
+				path: 'split_tunnel_rules',
+				component: () => import('@/views/splitTunnelRules.vue'),
+				meta: {
+					title: "Split Tunnel Rules"
+				}
+			},
+			{
 					name: "System Status",
 					path: 'system_status',
 					component: () => import("@/views/systemStatus.vue"),

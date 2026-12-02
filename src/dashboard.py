@@ -42,6 +42,8 @@ from modules.DashboardClients import DashboardClients
 from modules.DashboardPlugins import DashboardPlugins
 from modules.DashboardWebHooks import DashboardWebHooks
 from modules.NewConfigurationTemplates import NewConfigurationTemplates
+from modules.SplitTunnelRules import RuleError, SplitTunnelRules
+from modules.SplitTunnelRouting import RoutingError
 
 class CustomJsonEncoder(DefaultJSONProvider):
     def __init__(self, app):
@@ -196,6 +198,7 @@ def startThreads():
     bgThread.start()
     scheduleJobThread = threading.Thread(target=peerJobScheduleBackgroundThread, daemon=True)
     scheduleJobThread.start()
+    threading.Thread(target=SplitTunnelRules.background, daemon=True).start()
 
 dictConfig({
     'version': 1,
@@ -225,6 +228,7 @@ with app.app_context():
     DashboardWebHooks: DashboardWebHooks = DashboardWebHooks(DashboardConfig)
     NewConfigurationTemplates: NewConfigurationTemplates = NewConfigurationTemplates()
     InitWireguardConfigurationsList(startup=True)
+    SplitTunnelRules = SplitTunnelRules(WireguardConfigurations, DashboardConfig)
     DashboardClients: DashboardClients = DashboardClients(WireguardConfigurations)
     AdminOIDC = DashboardOIDC("Admin")
     app.register_blueprint(createClientBlueprint(WireguardConfigurations, DashboardConfig, DashboardClients))
@@ -1663,6 +1667,37 @@ def API_Email_PreviewBody():
 @app.get(f'{APP_PREFIX}/api/systemStatus')
 def API_SystemStatus():
     return ResponseObject(data=SystemStatus)
+
+def splitTunnelAdmin(handler):
+    @wraps(handler)
+    def authorized(*args, **kwargs):
+        if not (g.api_key_authenticated or ("username" in session and session.get("role") == "admin")):
+            return ResponseObject(False, "Administrator authentication required.", status_code=401)
+        try:
+            return handler(*args, **kwargs)
+        except (RuleError, RoutingError) as error:
+            return ResponseObject(False, str(error))
+        except (sqlalchemy.exc.SQLAlchemyError, OSError):
+            app.logger.exception("Split tunnel request failed")
+            return ResponseObject(False, "Split tunnel state could not be saved or applied.")
+    return authorized
+
+@app.get(f'{APP_PREFIX}/api/splitTunnelRules')
+@splitTunnelAdmin
+def API_SplitTunnelRules():
+    return ResponseObject(data=SplitTunnelRules.status())
+
+@app.get(f'{APP_PREFIX}/api/splitTunnelRules/export')
+@splitTunnelAdmin
+def API_SplitTunnelRules_Export():
+    return ResponseObject(data=SplitTunnelRules.export())
+
+@app.post(f'{APP_PREFIX}/api/splitTunnelRules/<any(save, delete, toggle, import):action>')
+@splitTunnelAdmin
+def API_SplitTunnelRules_Change(action):
+    request.max_content_length = 2 * 1024 * 1024
+    SplitTunnelRules.change(action, request.get_json(silent=True))
+    return ResponseObject()
 
 @app.get(f'{APP_PREFIX}/api/protocolsEnabled')
 def API_ProtocolsEnabled():
