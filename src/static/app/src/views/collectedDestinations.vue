@@ -9,7 +9,7 @@ const settingsFields = ["enabled", "hours", "flushSeconds", "retentionDays", "ma
 const status = ref(null);
 const settings = ref(null);
 const editing = ref(false);
-const filters = ref({client: "", recentHours: 0, protocol: "", portFrom: "", portTo: "", minTraffic: 0,
+const filters = ref({client: "", recentHours: 0, protocol: "", path: "", portFrom: "", portTo: "", minTraffic: 0,
 	minConnections: 0, uncovered: false, group: "ip", sort: "traffic", from: "", until: ""});
 const applied = ref({});
 const rows = ref([]);
@@ -266,6 +266,13 @@ onUnmounted(() => clearInterval(timer));
 			<label class="col-sm-3 col-lg">Protocol
 				<select v-model="filters.protocol" class="form-select">
 					<option value="">Any</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option>
+				</select>
+			</label>
+			<label class="col-sm-3 col-lg">Observed path
+				<select v-model="filters.path" class="form-select">
+					<option value="">All paths</option>
+					<option v-if="filters.path && !status?.observedPaths?.includes(filters.path)" :value="filters.path">{{ filters.path }}</option>
+					<option v-for="path in status?.observedPaths" :key="path" :value="path">{{ path }}</option>
 				</select>
 			</label>
 			<label class="col-sm-3 col-lg">Port from

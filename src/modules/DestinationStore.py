@@ -10,7 +10,7 @@ from collections import defaultdict
 import sqlalchemy as db
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
-from .SplitTunnelRules import RuleError, destination, overlapping
+from .SplitTunnelRules import INTERFACE, RuleError, destination, overlapping
 
 
 DEFAULTS = {"enabled": False, "hours": 0, "flushSeconds": 30, "retentionDays": 7,
@@ -194,6 +194,8 @@ class DestinationStore:
     def info(self):
         with self.engine.connect() as connection:
             count = connection.scalar(db.select(db.func.count()).select_from(self.entries))
+            path = self.entries.c.path
+            observed_paths = connection.scalars(db.select(path).distinct().order_by(path)).all()
             size = None
             if connection.dialect.name == "sqlite":
                 try:
@@ -204,7 +206,7 @@ class DestinationStore:
                 except db.exc.DatabaseError:
                     pass
         return {"rows": count, "sizeBytes": size if size is not None else count * 500,
-                "sizeEstimated": size is None}
+                "sizeEstimated": size is None, "observedPaths": observed_paths}
 
     def results(self, filters):
         if not isinstance(filters, dict):
@@ -226,6 +228,11 @@ class DestinationStore:
         query = table.select()
         if protocol:
             query = query.where(table.c.protocol == protocol)
+        path = filters.get("path")
+        if path not in (None, ""):
+            if not isinstance(path, str) or not INTERFACE.fullmatch(path):
+                raise RuleError("Invalid observed path.")
+            query = query.where(table.c.path == path)
         port_from = filters.get("portFrom")
         port_to = filters.get("portTo")
         if port_from is not None:
