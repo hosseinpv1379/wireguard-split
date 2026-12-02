@@ -44,6 +44,8 @@ from modules.DashboardWebHooks import DashboardWebHooks
 from modules.NewConfigurationTemplates import NewConfigurationTemplates
 from modules.SplitTunnelRules import RuleError, SplitTunnelRules
 from modules.SplitTunnelRouting import RoutingError
+from modules.DestinationCollector import DestinationCollector
+from modules.DestinationStore import integer as collectorInteger
 
 class CustomJsonEncoder(DefaultJSONProvider):
     def __init__(self, app):
@@ -199,6 +201,19 @@ def startThreads():
     scheduleJobThread = threading.Thread(target=peerJobScheduleBackgroundThread, daemon=True)
     scheduleJobThread.start()
     threading.Thread(target=SplitTunnelRules.background, daemon=True).start()
+    if destinationCollector:
+        destinationCollector.start()
+    else:
+        threading.Thread(target=retryDestinationCollector, daemon=True).start()
+
+def retryDestinationCollector():
+    global destinationCollector
+    while destinationCollector is None:
+        try:
+            destinationCollector = DestinationCollector(SplitTunnelRules)
+        except Exception:
+            time.sleep(5)
+    destinationCollector.start()
 
 dictConfig({
     'version': 1,
@@ -229,6 +244,11 @@ with app.app_context():
     NewConfigurationTemplates: NewConfigurationTemplates = NewConfigurationTemplates()
     InitWireguardConfigurationsList(startup=True)
     SplitTunnelRules = SplitTunnelRules(WireguardConfigurations, DashboardConfig)
+    try:
+        destinationCollector = DestinationCollector(SplitTunnelRules)
+    except Exception:
+        app.logger.exception("Could not initialize the destination collector")
+        destinationCollector = None
     DashboardClients: DashboardClients = DashboardClients(WireguardConfigurations)
     AdminOIDC = DashboardOIDC("Admin")
     app.register_blueprint(createClientBlueprint(WireguardConfigurations, DashboardConfig, DashboardClients))
@@ -1668,7 +1688,7 @@ def API_Email_PreviewBody():
 def API_SystemStatus():
     return ResponseObject(data=SystemStatus)
 
-def splitTunnelAdmin(handler):
+def routingAdmin(handler):
     @wraps(handler)
     def authorized(*args, **kwargs):
         if not (g.api_key_authenticated or ("username" in session and session.get("role") == "admin")):
@@ -1678,26 +1698,103 @@ def splitTunnelAdmin(handler):
         except (RuleError, RoutingError) as error:
             return ResponseObject(False, str(error))
         except (sqlalchemy.exc.SQLAlchemyError, OSError):
-            app.logger.exception("Split tunnel request failed")
-            return ResponseObject(False, "Split tunnel state could not be saved or applied.")
+            app.logger.exception("Routing or collector request failed")
+            return ResponseObject(False, "The request could not be completed.")
     return authorized
 
 @app.get(f'{APP_PREFIX}/api/splitTunnelRules')
-@splitTunnelAdmin
+@routingAdmin
 def API_SplitTunnelRules():
     return ResponseObject(data=SplitTunnelRules.status())
 
 @app.get(f'{APP_PREFIX}/api/splitTunnelRules/export')
-@splitTunnelAdmin
+@routingAdmin
 def API_SplitTunnelRules_Export():
     return ResponseObject(data=SplitTunnelRules.export())
 
 @app.post(f'{APP_PREFIX}/api/splitTunnelRules/<any(save, delete, toggle, import):action>')
-@splitTunnelAdmin
+@routingAdmin
 def API_SplitTunnelRules_Change(action):
     request.max_content_length = 2 * 1024 * 1024
     SplitTunnelRules.change(action, request.get_json(silent=True))
     return ResponseObject()
+
+@app.get(f'{APP_PREFIX}/api/collectedDestinations/status')
+@routingAdmin
+def API_CollectedDestinations_Status():
+    if destinationCollector is None:
+        return ResponseObject(False, "The destination collector could not initialize. See the panel logs.")
+    return ResponseObject(data=destinationCollector.status())
+
+
+@app.post(f'{APP_PREFIX}/api/collectedDestinations/<any(list, export, settings, clear, add):action>')
+@routingAdmin
+def API_CollectedDestinations(action):
+    if destinationCollector is None:
+        return ResponseObject(False, "The destination collector could not initialize. See the panel logs.")
+    request.max_content_length = 2 * 1024 * 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise RuleError("Request body must be a JSON object.")
+    store = destinationCollector.store
+    if action == "settings":
+        store.configure(data)
+        if not data["enrich"]:
+            destinationCollector.enrichment.clear()
+        return ResponseObject()
+    if action == "clear":
+        if data.get("confirm") is not True:
+            raise RuleError("Confirm deletion of all collected destinations.")
+        store.delete_all()
+        destinationCollector.enrichment.clear()
+        return ResponseObject()
+    if action == "add":
+        destinations = data.get("destinations")
+        if not isinstance(destinations, str):
+            raise RuleError("Provide the selected destination IPs or CIDRs.")
+        if "existing" in data:
+            rule_id = data["existing"]
+            if not isinstance(rule_id, str):
+                raise RuleError("Choose an existing split tunnel rule.")
+            with SplitTunnelRules.engine.connect() as connection:
+                rule = connection.execute(SplitTunnelRules.rules.select().where(
+                    SplitTunnelRules.rules.c.id == rule_id)).mappings().one_or_none()
+            if rule is None:
+                raise RuleError("Split tunnel rule no longer exists.")
+            fields = ("ingress", "target", "scope", "peers", "note", "enabled")
+            values = {key: rule[key] for key in fields}
+        else:
+            values = {key: value for key, value in data.items() if key != "destinations"}
+        SplitTunnelRules.change("import", {**values, "destinations": destinations})
+        return ResponseObject()
+
+    rows = store.results(data.get("filters", {}))
+    if action == "list":
+        page = collectorInteger(data.get("page", 1), 1, 1000, "Page")
+        visible = rows[(page - 1) * 50:page * 50]
+        if store.settings()["enrich"]:
+            destinationCollector.enrichment.annotate(visible)
+        return ResponseObject(data={"rows": visible, "total": len(rows)})
+    if data.get("format") == "txt":
+        return ResponseObject(data="".join(f"{address}\n" for address in dict.fromkeys(
+            row["destination"] for row in rows
+        )))
+    if data.get("format") != "csv":
+        raise RuleError("Choose CSV or TXT export.")
+    import csv
+    from io import StringIO
+
+    output = StringIO()
+    writer = csv.writer(output)
+    fields = ("destination", "protocol", "port", "connections", "bytes_up", "bytes_down",
+              "packets_up", "packets_down", "clients", "first_seen", "last_seen")
+    writer.writerow([*fields, "paths"])
+    for row in rows:
+        paths = ", ".join(row["paths"])
+        if paths.startswith(("=", "+", "-", "@")):
+            paths = "'" + paths
+        writer.writerow([*(row[field] for field in fields), paths])
+    return ResponseObject(data=output.getvalue())
 
 @app.get(f'{APP_PREFIX}/api/protocolsEnabled')
 def API_ProtocolsEnabled():

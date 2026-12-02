@@ -16,6 +16,8 @@ TABLE_BASE = 42000
 PRIORITY_BASE = 12000
 PROTOCOL = 242
 MASK = 0xffffff00
+MARK_PREFIX = 0x57400000
+MARK_PREFIX_MASK = 0xfffe0000
 ROUTE_METRIC = 10
 THROW_METRIC = 42760
 
@@ -25,7 +27,7 @@ class RoutingError(RuntimeError):
 
 
 def mark(slot):
-    return 0x57400000 | ((slot + 1) << 8)
+    return MARK_PREFIX | ((slot + 1) << 8)
 
 
 def run(*args, **kwargs):
@@ -60,6 +62,9 @@ def collapse(networks):
 
 
 class SplitTunnelRouting:
+    table = TABLE
+    owner = OWNER
+
     def __init__(self, state_path):
         self.state_path = state_path
         self.sets = {}
@@ -160,24 +165,24 @@ class SplitTunnelRouting:
 
     def firewall_batch(self, sets, chains):
         existing = nft_objects(run("nft", "-a", "-j", "list", "tables"), "table")
-        table = next((entry for entry in existing if entry["family"] == "inet" and entry["name"] == TABLE), None)
+        table = next((entry for entry in existing if entry["family"] == "inet" and entry["name"] == self.table), None)
         handle = table["handle"] if table else None
         if not chains and not table:
             return []
         if table and handle != self.table_handle:
-            objects = nft_objects(run("nft", "-j", "-t", "list", "table", "inet", TABLE), "chain")
-            if not any(entry["name"] == OWNER for entry in objects):
-                raise RoutingError(f"nftables table {TABLE} is already in use.")
+            objects = nft_objects(run("nft", "-j", "-t", "list", "table", "inet", self.table), "chain")
+            if not any(entry["name"] == self.owner for entry in objects):
+                raise RoutingError(f"nftables table {self.table} is already in use.")
         if not chains:
-            return [f"delete table inet {TABLE}"]
+            return [f"delete table inet {self.table}"]
 
-        prefix = f"inet {TABLE}"
+        prefix = f"inet {self.table}"
         batch = []
         old_sets, old_chains = self.sets, self.chains
         if not table or handle != self.table_handle:
             if table:
                 batch.append(f"delete table {prefix}")
-            batch.extend((f"add table {prefix}", f"add chain {prefix} {OWNER}"))
+            batch.extend((f"add table {prefix}", f"add chain {prefix} {self.owner}"))
             old_sets, old_chains = {}, {}
 
         for name, (family, interval, values) in sets.items():
@@ -221,11 +226,14 @@ class SplitTunnelRouting:
         for command in before:
             run(*command)
         if batch:
-            self.table_handle = None
-            run("nft", "-f", "-", input=script)
-            tables = nft_objects(run("nft", "-a", "-j", "list", "tables"), "table")
-            self.table_handle = next((entry["handle"] for entry in tables
-                                      if entry["family"] == "inet" and entry["name"] == TABLE), None)
-            self.sets, self.chains = sets, chains
+            self.commit_firewall(script, sets, chains)
         for command in after:
             run(*command)
+
+    def commit_firewall(self, script, sets, chains):
+        self.table_handle = None
+        run("nft", "-f", "-", input=script)
+        tables = nft_objects(run("nft", "-a", "-j", "list", "tables"), "table")
+        self.table_handle = next((entry["handle"] for entry in tables
+                                  if entry["family"] == "inet" and entry["name"] == self.table), None)
+        self.sets, self.chains = sets, chains

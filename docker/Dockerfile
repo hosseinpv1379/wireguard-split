@@ -115,7 +115,7 @@ LABEL maintainer="dselen@nerthus.nl"
 
 # Install only the runtime dependencies
 RUN apk add --no-cache \
-    iproute2 iptables nftables \
+    iproute2 iptables nftables conntrack-tools \
     bash curl procps openrc \
     tzdata wireguard-tools envsubst
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]

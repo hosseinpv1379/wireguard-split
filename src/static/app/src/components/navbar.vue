@@ -97,6 +97,12 @@ export default {
 						</RouterLink>
 					</li>
 					<li class="nav-item">
+						<RouterLink to="/collected_destinations" class="nav-link rounded-3" active-class="active">
+							<i class="bi bi-list-ul me-2"></i>
+							<LocaleText t="Collected Destinations"></LocaleText>
+						</RouterLink>
+					</li>
+					<li class="nav-item">
 						<RouterLink class="nav-link rounded-3" to="/webhooks"
 									active-class="active">
 							<i class="bi bi-postcard me-2"></i>

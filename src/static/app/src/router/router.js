@@ -98,6 +98,14 @@ const router = createRouter({
 					}
 				},
 				{
+				name: "Collected Destinations",
+				path: 'collected_destinations',
+				component: () => import('@/views/collectedDestinations.vue'),
+				meta: {
+					title: "Collected Destinations"
+				}
+			},
+			{
 				name: "Split Tunnel Rules",
 				path: 'split_tunnel_rules',
 				component: () => import('@/views/splitTunnelRules.vue'),
