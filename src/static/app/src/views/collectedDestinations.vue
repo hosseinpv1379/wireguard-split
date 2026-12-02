@@ -9,7 +9,7 @@ const settingsFields = ["enabled", "hours", "flushSeconds", "retentionDays", "ma
 const status = ref(null);
 const settings = ref(null);
 const editing = ref(false);
-const filters = ref({client: "", recentHours: 0, protocol: "", port: "", minTraffic: 0,
+const filters = ref({client: "", recentHours: 0, protocol: "", portFrom: "", portTo: "", minTraffic: 0,
 	minConnections: 0, uncovered: false, group: "ip", sort: "traffic", from: "", until: ""});
 const applied = ref({});
 const rows = ref([]);
@@ -93,12 +93,19 @@ async function load(newPage = 1) {
 }
 
 function applyFilters() {
+	const portFrom = filters.value.portFrom === "" ? null : Number(filters.value.portFrom);
+	const portTo = filters.value.portTo === "" ? null : Number(filters.value.portTo);
+	if (portFrom !== null && portTo !== null && portFrom > portTo) {
+		error.value = "The first port must be less than or equal to the last port.";
+		return;
+	}
 	applied.value = {...filters.value,
 		client: filters.value.client ? JSON.parse(filters.value.client) : null,
 		recentHours: Number(filters.value.recentHours),
 		minTraffic: Number(filters.value.minTraffic),
 		minConnections: Number(filters.value.minConnections),
-		port: filters.value.port === "" ? null : Number(filters.value.port),
+		portFrom,
+		portTo,
 		from: filters.value.from ? Math.floor(new Date(filters.value.from).getTime() / 1000) : 0,
 		until: filters.value.until ? Math.floor(new Date(filters.value.until).getTime() / 1000) : 0
 	};
@@ -261,8 +268,11 @@ onUnmounted(() => clearInterval(timer));
 					<option value="">Any</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option>
 				</select>
 			</label>
-			<label class="col-sm-3 col-lg">Port
-				<input v-model="filters.port" type="number" min="0" max="65535" class="form-control" placeholder="Any">
+			<label class="col-sm-3 col-lg">Port from
+				<input v-model.number="filters.portFrom" type="number" min="0" max="65535" class="form-control" placeholder="Any">
+			</label>
+			<label class="col-sm-3 col-lg">Port to
+				<input v-model.number="filters.portTo" type="number" min="0" max="65535" class="form-control" placeholder="Any">
 			</label>
 			<label class="col-sm-3 col-lg">Minimum bytes
 				<input v-model.number="filters.minTraffic" type="number" min="0" class="form-control">

@@ -226,6 +226,16 @@ class DestinationStore:
         query = table.select()
         if protocol:
             query = query.where(table.c.protocol == protocol)
+        port_from = filters.get("portFrom")
+        port_to = filters.get("portTo")
+        if port_from is not None:
+            port_from = integer(port_from, 0, 65535, "First port")
+            query = query.where(table.c.port >= port_from)
+        if port_to is not None:
+            port_to = integer(port_to, 0, 65535, "Last port")
+            query = query.where(table.c.port <= port_to)
+        if port_from is not None and port_to is not None and port_from > port_to:
+            raise RuleError("The first port must be less than or equal to the last port.")
         if filters.get("port") is not None:
             query = query.where(table.c.port == integer(filters["port"], 0, 65535, "Port"))
         if recent:
