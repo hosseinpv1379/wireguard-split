@@ -135,6 +135,8 @@ class DestinationExplorer:
     def record(self, connection, rows, session_id=""):
         if not rows:
             return
+        if not session_id and self.store.analytics is not None:
+            self.store.analytics.record(connection, rows)
         buckets = {}
         for seen, row in rows:
             bucket = seen // 60 * 60
@@ -675,7 +677,7 @@ class DestinationExplorer:
             ], ["admin", "kind", "name"])
         return len(addresses)
 
-    def workflow(self, admin, filters, refs, session, options, apply_token=None):
+    def workflow(self, admin, filters, refs, session, options, apply_token=None, selected=None):
         if not isinstance(options, dict) or options.keys() - {
                 "type", "protocol", "ports", "confirm_ports", "destination", "existing",
                 "ingress", "target", "scope", "peers", "note", "enabled", "tag_id", "new_tag"}:
@@ -684,7 +686,8 @@ class DestinationExplorer:
         kind = options.get("type", "ip")
         if kind not in ("ip", "ip-port", "port"):
             raise RuleError("Choose a rule type.")
-        selected = self.selected(admin, filters, refs, session)
+        if selected is None:
+            selected = self.selected(admin, filters, refs, session)
         if not selected:
             raise RuleError("The selected rows are no longer available.")
         with split.engine.connect() as connection:

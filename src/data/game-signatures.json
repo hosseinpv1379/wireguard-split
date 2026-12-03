@@ -1,0 +1,17 @@
+[
+  {
+    "name": "Steam Store",
+    "category": "other",
+    "enabled": true,
+    "evidence": [
+      {
+        "type": "domain",
+        "value": "store.steampowered.com",
+        "weight": 60,
+        "source": "imported",
+        "added_by": "repository",
+        "reference": "https://store.steampowered.com/about/"
+      }
+    ]
+  }
+]

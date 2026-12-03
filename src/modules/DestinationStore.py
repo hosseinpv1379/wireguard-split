@@ -43,6 +43,7 @@ def row_key(ingress, peer, address, protocol, port):
 class DestinationStore:
     def __init__(self, split, migrate=True):
         self.split = split
+        self.analytics = None
         self.explorer = None
         self.engine = split.engine
         self.metadata = db.MetaData()
@@ -134,6 +135,8 @@ class DestinationStore:
             connection.execute(self.control.update().where(self.control.c.id == 1).
                                values(options={**options, "_lastBatch": previous.get("_lastBatch")},
                                       expires=expires, generation=generation))
+            if self.analytics is not None:
+                self.analytics.exclude(connection, set(options["excluded"]) - saved_exclusions)
             if gaming is not None:
                 gaming.end_excluded(connection, set(options["excluded"]))
 
@@ -152,6 +155,8 @@ class DestinationStore:
             connection.execute(self.control.update().where(self.control.c.id == 1).
                                values(generation=str(uuid.uuid4())))
             connection.execute(self.entries.delete())
+            if self.analytics is not None:
+                self.analytics.clear(connection)
             if gaming is not None:
                 gaming.clear(connection)
             if self.explorer is not None:

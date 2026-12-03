@@ -211,6 +211,8 @@ class DestinationCollector:
         from .DestinationExplorer import DestinationExplorer
         self.explorer = self.store.explorer = DestinationExplorer(
             self.store, self.gaming, self.dns.domains, enrichment=self.enrichment)
+        from .GameAnalytics import GameAnalytics
+        self.analytics = self.store.analytics = GameAnalytics(self.store, self.explorer)
         self.runtime = {"running": False, "lastFlush": None, "accounting": False, "error": None,
                         "warning": None, "lostEvents": 0, "expiredAttribution": 0, "gamingReady": None}
         self.batch = {}
@@ -239,12 +241,21 @@ class DestinationCollector:
         threading.Thread(target=self.enrichment.background, name="destination-enrichment", daemon=True).start()
         self.dns.start()
 
+    def analytics_worker(self):
+        while True:
+            try:
+                self.analytics.maintain()
+            except Exception:
+                LOGGER.exception("Game analytics maintenance failed")
+            time.sleep(30)
+
     def background(self):
         try:
             lower_priority()
             self.firewall.state_path.mkdir(mode=0o700, exist_ok=True)
             with (self.firewall.state_path / "lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                threading.Thread(target=self.analytics_worker, name="game-analytics", daemon=True).start()
                 self.supervise()
         except Exception as error:
             LOGGER.exception("Could not start destination collector")

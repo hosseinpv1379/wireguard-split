@@ -1873,6 +1873,18 @@ def API_ExploreDestinations(action):
                                                 data.get("options"), token))
 
 
+@app.post(f'{APP_PREFIX}/api/collectedDestinations/analytics/<action>')
+@routingAdmin
+def API_GameAnalytics(action):
+    if destinationCollector is None:
+        raise RuleError("Destination collector is unavailable.")
+    request.max_content_length = 2 * 1024 * 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise RuleError("Expected a JSON object.")
+    return ResponseObject(data=destinationCollector.analytics.api(action, data, destination_admin_key()))
+
+
 @app.get(f'{APP_PREFIX}/api/collectedDestinations/status')
 @routingAdmin
 def API_CollectedDestinations_Status():

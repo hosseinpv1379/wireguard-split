@@ -2,6 +2,7 @@
 import {computed, nextTick, onMounted, onUnmounted, ref, watch} from "vue";
 import {useRoute, useRouter} from "vue-router";
 import {fetchGet, fetchPost} from "@/utilities/fetch.js";
+import GameAnalytics from "@/components/destinationExplorer/gameAnalytics.vue";
 import CollectorSettings from "@/components/destinationExplorer/collectorSettings.vue";
 import ExplorerTable from "@/components/destinationExplorer/explorerTable.vue";
 import RuleDialog from "@/components/destinationExplorer/ruleDialog.vue";
@@ -301,12 +302,12 @@ async function suggest() {
 	if (result) suggestions.value = result;
 }
 
-async function openRule(mode, refs = [...selection.value.values()], match) {
+async function openRule(mode, refs = [...selection.value.values()], match, analyticsFilters) {
 	if (!refs.length) return;
 	await refreshRules();
 	preview.value = null;
 	ruleError.value = "";
-	rule.value = {mode, refs, match};
+	rule.value = {mode, refs, match, analyticsFilters};
 	await nextTick();
 	ruleArea.value?.scrollIntoView({block: "start"});
 }
@@ -316,7 +317,11 @@ async function ruleAction(action, options) {
 	busy.value = true;
 	ruleError.value = "";
 	try {
-		const response = await request(action, {...context(), options, selection: rule.value.refs,
+		let response;
+        if (rule.value.analyticsFilters) {
+            await fetchPost(endpoint + "/analytics/" + action + "Rule", {filters: rule.value.analyticsFilters,
+                options, selection: rule.value.refs.map(ref => ref.key), token: preview.value?.token}, r => response = r);
+        } else response = await request(action, {...context(), options, selection: rule.value.refs,
 			...(action === "apply" ? {token: preview.value?.token} : {})});
 		if (!response?.status) {
 			ruleError.value = response?.message ?? t("Request failed");
@@ -437,6 +442,8 @@ onUnmounted(() => {
 		<h2 class="h4 mb-3">{{ t("Collected Destinations") }}</h2>
 		<div v-if="error" class="alert alert-danger" role="alert">{{ error }}</div>
 		<div v-if="notice" class="alert alert-success" role="status">{{ notice }}</div>
+		<GameAnalytics :clients="guide.clients" :split="split" :session-id="sessionId" @rule="openRule"
+            @clear="selection.clear(); refreshPrefs(); sessionId ? router.replace({query: {}}) : load(1); refreshStatus()" />
 		<CollectorSettings :status="status" @status="refreshStatus" @dns-cleared="load()"
 			@clear="selection.clear(); refreshPrefs(); sessionId ? router.replace({query: {}}) : load(1); refreshStatus()" />
 
@@ -637,8 +644,8 @@ onUnmounted(() => {
 		</div>
 
 		<div v-if="rule" ref="ruleArea">
-		<RuleDialog :mode="rule.mode" :split="split" :session="gamingSession" :count="rule.refs.length" :suggestion="rule.match"
-			:initial="{ingress: applied.client?.[0], peer: applied.client?.[1]}" :busy="busy" :preview="preview" :error="ruleError"
+		<RuleDialog :mode="rule.mode" :split="split" :session="rule.analyticsFilters ? null : gamingSession" :count="rule.refs.length" :suggestion="rule.match"
+			:initial="{ingress: (rule.analyticsFilters || applied).client?.[0], peer: (rule.analyticsFilters || applied).client?.[1]}" :busy="busy" :preview="preview" :error="ruleError"
 			@preview="ruleAction('preview', $event)" @apply="ruleAction('apply', $event)" @invalidate="preview = null" @close="rule = null" />
 		</div>
 
