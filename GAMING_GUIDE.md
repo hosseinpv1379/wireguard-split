@@ -6,7 +6,7 @@ Open **Gaming Guide** in the admin sidebar. The page and the seeded notes suppor
 
 1. Choose **Capture session for a game**. Select a test client and enter the game name or choose one from the suggestions.
 2. Start the capture and wait for **Capture is ready**. The client must be connected and have an individual tunnel IP. Peers excluded from the Destination Collector cannot be captured.
-3. Launch the game, join a match and play. Close the game and allow the relevant connections to finish before stopping. The collector gets byte accounting when those connections expire. Counts can still identify destinations when bytes are unavailable.
+3. Launch the game, join a match and play. The collector samples live counters during the session, so leave it running through the match. Counts can still identify destinations when bytes are unavailable.
 4. Choose **Stop capture**, then **View destinations**. Refresh the results if the last batch is still being written. The results are sorted by traffic. Use the protocol, destination port and Domains columns together to identify likely game servers. The existing filters, CSV/TXT exports and destination-based Split Tunnel form apply to the session.
 
 A named capture uses the Destination Collector for one peer. It can run with the general collection switch off. It leaves the general collection setting as configured. Captures contain new public connections observed in the session window, including any background applications on that device. Connections already established before the capture and counters that arrive after it ends are outside the snapshot. DNS names are associations previously observed for the peer. Shared CDN addresses and relays can appear across games.

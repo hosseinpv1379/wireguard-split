@@ -4,9 +4,9 @@ Open **Collected Destinations** in the admin panel and choose **Collector settin
 
 The collector processes TCP, UDP, ICMP and ICMPv6 connection events in the network namespace of WGDashboard. It attributes original forwarded connections to the panel's peers using their live individual WireGuard source addresses (`/32` or `/128`). Any peer with only a routed subnet needs an individual tunnel IP entry for attribution. Public destinations are checked against the same protected IPs and ranges as Split Tunnel. The collector skips DNAT connections and protected destinations. Set `WGD_SPLIT_PROTECTED` for public addresses owned by your deployment outside the panel's network namespace.
 
-A low-priority worker subscribes to conntrack events via pyroute2 and retries after a failure. It uses its own `inet wgdcollect` nftables table. The highest 32 conntrack label bits are reserved for ingress identity and the path at connection start. Flows with those bits already occupied are skipped. The collector preserves packet and connection marks. A split path requires both the existing split mark and the corresponding output interface. `main` represents the normal routing path.
+A low-priority worker subscribes to conntrack events via pyroute2 and retries after a failure. It uses its own `inet wgdcollect` nftables table. The highest 32 conntrack label bits are reserved for ingress identity and the path when first tagged. The collector ignores labels it cannot attribute to its current run, including old labels after a settings change that resets collection. Reconnect those flows to collect them under the new settings. The collector preserves packet and connection marks. A split path requires both the existing split mark and the corresponding output interface. `main` represents the normal routing path.
 
-Connection counts become visible after the next flush. The kernel supplies bytes and packets at connection expiry when conntrack accounting is available. The traffic column can lag for active or long-lived flows. A short capture may end before those counters arrive. The worker holds attribution for up to 32,768 active flows in memory while waiting for final counters. A restart can lose the in-memory batch and final counters for existing flows. The panel warns on buffer overflows, capacity pressure, and active-flow limit hits. Each row accumulates counters over its lifetime. Date filters use an aggregate's **last seen** timestamp.
+New TCP, UDP and ICMP connections become visible after the next flush. The worker samples live conntrack counters at most 15 seconds apart under normal load and adds the difference from the previous sample. The final event adds any remainder. Traffic from reused connections, including UDP/443 (QUIC), can appear while the connection is still open. An already-open connection that the collector newly recognizes uses its first sample as the baseline. After a worker restart, the first sample of surviving tagged connections also serves as a baseline, so counts and bytes already submitted to the database are not added again. Unflushed bytes may be lost at restart. The worker holds attribution for up to 32,768 active flows and warns on capacity or event loss. Each row accumulates counters over its lifetime. Date filters use an aggregate's **last seen** timestamp.
 
 The default flush is every 30 seconds, with earlier flushes once the in-memory batch reaches 2,048 aggregate keys. The default retention is seven days. The default cap is 20,000 aggregate rows, adjustable up to 250,000. Eviction removes oldest rows first, with lower traffic preferred when timestamps match. Disk pages can be reused after deletion. The displayed SQLite size is the table and index footprint when `dbstat` is available. Other backends show an estimate.
 
@@ -24,13 +24,22 @@ To test a local build, run `docker build -f docker/Dockerfile -t wireguard-split
 
 If accounting is available but disabled, the native worker enables it when collection starts. If it made the change on a writable native host, it persists the setting in `/etc/sysctl.d/90-wgdashboard-conntrack.conf`. A pre-existing file at that path is preserved. Accounting is a namespace-wide kernel setting and adds packet and byte counters to new connections.
 
-In Docker, the process may receive a read-only sysctl. Enable the commented Compose setting below when the host supports it, then recreate the container. This persists the value in Compose. A container recreation interrupts the services in that container.
+The supplied Compose file uses bridge networking and enables accounting in the container's network namespace. For an existing bridge deployment, add the setting below and recreate the container. A container recreation interrupts the services in that container. If Docker reports the sysctl is missing, make sure the host has the `nf_conntrack` module loaded before startup.
 
 ```yaml
 sysctls:
   net.ipv4.ip_forward: "1"
   net.netfilter.nf_conntrack_acct: "1"
 ```
+
+If the container uses `network_mode: host` on Linux, keep `NET_ADMIN` and omit both `ports` and `sysctls` from the service. This lets WGDashboard access WireGuard interfaces in the host network namespace. Enable accounting directly on the Linux host:
+
+```sh
+sudo sysctl -w net.netfilter.nf_conntrack_acct=1
+sudoedit /etc/sysctl.d/90-wgdashboard-conntrack.conf
+```
+
+In that file, set `net.netfilter.nf_conntrack_acct = 1` to persist it. The runtime command takes effect with the container running. Reopen the client application to use new conntrack entries with counters. If the key is missing, load `nf_conntrack` on the host first. Check `net.ipv4.ip_forward` on the host separately if it is not already enabled for WireGuard.
 
 Connection counts remain available when accounting is unavailable. The page shows an accounting warning and zero byte or packet totals where counters are unavailable.
 
@@ -63,7 +72,7 @@ curl -4 --connect-timeout 5 https://1.1.1.1/
 ping -c 3 1.1.1.1
 ```
 
-After the flush interval, use **Refresh results** and filter for the client and protocol. Compare with an excluded peer and try a destination covered by an enabled split rule. Expect `main` for normal egress and an interface name for observed split egress. Wait for the conntrack entry to expire to see its final byte and packet counters. With temporary collection enabled, the panel stops collecting at the stored deadline. Test **Delete all collected data** with a disposable dataset before using it on a live installation.
+Keep a video or other long-lived connection active while checking the table. After a sample and flush, filter for the client and protocol. If accounting has just been enabled, reconnect the client application to create an entry with counters. Compare with an excluded peer and try a destination covered by an enabled split rule. Expect `main` for normal egress and an interface name for observed split egress. With temporary collection enabled, the panel stops collecting at the stored deadline. Test **Delete all collected data** with a disposable dataset before using it on a live installation.
 
 ## Disable or roll back
 
@@ -81,4 +90,4 @@ After the flush interval, use **Refresh results** and filter for the client and 
      sudo nft delete table inet wgdcollect
    ```
 
-4. If the collector created the native sysctl drop-in, remove that file when rolling back accounting. Restore the previous value only after checking whether another service uses accounting. For Docker, remove the Compose sysctl override before the next planned recreation.
+4. If a sysctl drop-in was added for accounting on the host, remove it when rolling back accounting. Restore the previous value only after checking whether another service uses accounting. In bridge mode, remove the Compose sysctl override before the next planned recreation.

@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from shutil import which
 
@@ -22,7 +23,7 @@ import sqlalchemy as db
 
 from .DestinationStore import BATCH_SIZE, COUNTERS, DestinationStore, address_allowed, row_key
 from .GamingSessions import GamingSessions, now_ms
-from .SplitTunnelRouting import MARK_PREFIX, MARK_PREFIX_MASK, MASK, RoutingError, SplitTunnelRouting, mark, run
+from .SplitTunnelRouting import MARK_PREFIX, MARK_PREFIX_MASK, MASK, RoutingError, SplitTunnelRouting, mark, nft_objects, run
 
 
 LABEL_START = 96
@@ -34,6 +35,16 @@ NEW_TYPE, DESTROY_TYPE = 0x100, 0x102
 NEW_AND_DESTROY = 0b101
 MAX_ACTIVE = 32768
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class ActiveFlow:
+    row: dict
+    general: bool
+    capture_id: str | None
+    counted: bool = True
+    totals: dict = field(default_factory=dict)
+    sample: int = 0
 
 
 def lower_priority():
@@ -61,7 +72,7 @@ class CollectorFirewall(SplitTunnelRouting):
             return {}
         sets, chains, contexts = {}, {}, {}
         reserved = label_bits(0xffffffff)
-        rules = ["ct direction reply return", "ct status confirmed return", "ct status dnat return",
+        rules = ["ct direction reply return", "ct status dnat return",
                  "meta l4proto != { tcp, udp, icmp, ipv6-icmp } return",
                  f"ct label & {reserved} != (0 & 1) return"]
         for family in (4, 6):
@@ -221,6 +232,8 @@ class DestinationCollector:
         self.session_batch = []
         self.session_batch_id = None
         self.active = {}
+        self.sample_number = 0
+        self.resume_sampling = False
         self.generation = None
         self.last_loss_log = None
         self.kernel_drops = None
@@ -316,8 +329,28 @@ class DestinationCollector:
             if path.read_text().strip() != "1":
                 raise OSError("accounting remains disabled")
         except OSError:
-            return False, "Conntrack byte and packet accounting is unavailable. Connection counts still work."
+            return False, ("Conntrack accounting is unavailable. Connection counts are still collected. "
+                           "Enable net.netfilter.nf_conntrack_acct=1 in this network namespace; "
+                           "only new connections get byte and packet counters.")
         return True, " ".join(warnings)
+
+    def sample(self, labels, protected, general, capture):
+        from pyroute2.netlink.nfnetlink.nfctsocket import NFCTSocket
+
+        if not labels:
+            return
+        self.sample_number += 1
+        with NFCTSocket(nfgen_family=socket.AF_UNSPEC) as socket_dump:
+            for entry in socket_dump.dump():
+                self.record(entry, labels, protected, general, capture, sampled=True)
+                if max(len(self.history_batch), len(self.session_batch)) >= BATCH_SIZE:
+                    self.flush(cleanup=False)
+        self.resume_sampling = False
+        # A DESTROY can be queued while the dump is in progress. Give it a full
+        # interval to arrive before reclaiming attribution for a missing entry.
+        for flow, attribution in list(self.active.items()):
+            if attribution.sample < self.sample_number - 1:
+                del self.active[flow]
 
     def table_warning(self):
         messages = []
@@ -368,10 +401,12 @@ class DestinationCollector:
         return labels, protected
 
     def collect(self):
+        from pyroute2.netlink.exceptions import NetlinkError
+
         stream = None
-        next_config = next_inventory = next_flush = next_cleanup = 0
+        next_config = next_inventory = next_sample = next_flush = next_cleanup = 0
         labels, protected = {}, {}
-        accounting_notice = ""
+        accounting_notice = sample_warning = ""
         interval = 0
         capture = None
         try:
@@ -390,6 +425,11 @@ class DestinationCollector:
                         interval = settings["flushSeconds"]
                         next_flush = now + interval
                     if settings["generation"] != self.generation:
+                        self.resume_sampling = False
+                        if self.generation is None and (settings["enabled"] or capture) and which("nft"):
+                            tables = nft_objects(run("nft", "-j", "list", "tables"), "table")
+                            self.resume_sampling = any(item["family"] == "inet" and item["name"] == self.firewall.table
+                                                       for item in tables)
                         self.batch.clear()
                         self.history_batch.clear()
                         self.batch_id = None
@@ -424,6 +464,8 @@ class DestinationCollector:
                         stream, decoder = self.subscription()
                         accounting, accounting_notice = self.accounting()
                         self.runtime["accounting"] = accounting
+                        sample_warning = ""
+                        next_sample = 0
                         next_flush = now + settings["flushSeconds"]
 
                 if stream is None:
@@ -438,12 +480,24 @@ class DestinationCollector:
                     ready = capture and any(
                         ingress == capture["ingress"] and capture["peer"] in peers.values()
                         for ingress, peers, _ in labels.values())
-                    warning = " ".join(filter(None, (accounting_notice, self.table_warning(),
+                    warning = " ".join(filter(None, (accounting_notice, sample_warning, self.table_warning(),
                         "" if labels else "Waiting for active WireGuard peers with individual tunnel IPs.")))
                     self.runtime.update(running=True, error=None, warning=warning or None,
                                         gamingReady=capture["id"] if ready else None)
                     next_inventory = now + 5
 
+                if labels and (now >= next_sample or now >= next_flush):
+                    general = settings["enabled"] and (not settings["expires"] or time.time() < settings["expires"])
+                    try:
+                        self.sample(labels, protected, general, capture)
+                    except (NetlinkError, OSError, RuntimeError) as error:
+                        message = f"Could not read live conntrack counters: {error}"
+                        if sample_warning != message:
+                            LOGGER.warning(message)
+                        sample_warning = message
+                    else:
+                        sample_warning = ""
+                    next_sample = now + min(interval, 15)
                 if now >= next_flush or max(len(self.history_batch), len(self.session_batch)) >= BATCH_SIZE:
                     self.flush(cleanup=True)
                     next_flush = now + settings["flushSeconds"]
@@ -476,10 +530,10 @@ class DestinationCollector:
             LOGGER.warning("Conntrack event buffer overflow, destination totals may be incomplete")
             self.last_loss_log = now
 
-    def record(self, event, labels, protected, general=True, capture=None):
+    def record(self, event, labels, protected, general=True, capture=None, sampled=False):
         event_type = event["header"]["type"]
         context = None
-        if event_type == NEW_TYPE:
+        if sampled or event_type == NEW_TYPE:
             label = event.get_attr("CTA_LABELS")
             context = labels.get(label >> LABEL_START) if isinstance(label, int) else None
             if context is None:
@@ -508,46 +562,66 @@ class DestinationCollector:
         seen_ms = now_ms()
         now = seen_ms // 1000
         counters = dict.fromkeys(COUNTERS, 0)
-        if event_type == NEW_TYPE:
+        attribution = self.active.get(flow)
+        baseline = sampled and attribution is None
+        if sampled or event_type == NEW_TYPE:
             ingress, peers, path = context
             peer = peers.get(source)
-            if not peer or flow in self.active or not address_allowed(ipaddress.ip_address(address), protected):
+            if not peer or not address_allowed(ipaddress.ip_address(address), protected):
                 return
             capture_id = None
-            if (capture and (ingress, peer) == (capture["ingress"], capture["peer"])
+            if (not sampled and capture and (ingress, peer) == (capture["ingress"], capture["peer"])
                     and capture["started_at"] <= seen_ms < capture["deadline"]):
                 capture_id = capture["id"]
-            if not general and not capture_id:
-                return
-            key = row_key(ingress, peer, address, protocol, port)
-            first_seen = now
-            counters["connections"] = 1
-            # The bounded correlation covers kernels that omit labels on DESTROY.
-            if self.runtime["accounting"]:
+            if attribution is None:
+                if not general and not capture_id:
+                    return
                 if len(self.active) >= MAX_ACTIVE:
-                    self.active.pop(next(iter(self.active)))
                     self.runtime["expiredAttribution"] += 1
-                self.active[flow] = (key, ingress, peer, path, first_seen, general, capture_id)
+                    return
+                values = {"key": row_key(ingress, peer, address, protocol, port), "ingress": ingress, "peer": peer,
+                          "source": source, "destination": address, "protocol": protocol, "port": port,
+                          "first_seen": now, "path": path}
+                count = not sampled or not self.resume_sampling
+                attribution = self.active[flow] = ActiveFlow(values, general, capture_id, count,
+                                                              sample=self.sample_number)
+                counters["connections"] = int(count)
+            elif not sampled:
+                if attribution.counted:
+                    return
+                attribution.counted = True
+                attribution.capture_id = capture_id
+                counters["connections"] = 1
         else:
-            attribution = self.active.pop(flow, None)
-            if attribution is None or not address_allowed(ipaddress.ip_address(address), protected):
+            if attribution is None:
                 return
-            key, ingress, peer, path, first_seen, entered_general, capture_id = attribution
-            general = general and entered_general
+            del self.active[flow]
+            if not address_allowed(ipaddress.ip_address(address), protected):
+                return
+        if sampled:
+            attribution.sample = self.sample_number
+        if sampled or event_type == DESTROY_TYPE:
             for direction, label in (("up", "ORIG"), ("down", "REPLY")):
                 values = event.get_attr(f"CTA_COUNTERS_{label}")
                 if values is not None:
-                    counters[f"bytes_{direction}"] = values.get_attr("CTA_COUNTERS_BYTES") or 0
-                    counters[f"packets_{direction}"] = values.get_attr("CTA_COUNTERS_PACKETS") or 0
-        values = {"key": key, "ingress": ingress, "peer": peer, "source": source, "destination": address,
-                  "protocol": protocol, "port": port, "first_seen": first_seen, "path": path, "last_seen": now}
-        if capture_id and capture and capture_id == capture["id"]:
+                    for unit in ("bytes", "packets"):
+                        name = f"{unit}_{direction}"
+                        total = values.get_attr(f"CTA_COUNTERS_{unit.upper()}") or 0
+                        # The first snapshot of a pre-existing flow is a baseline.
+                        previous = attribution.totals.get(name, total if baseline else 0)
+                        counters[name] = max(0, total - previous)
+                        attribution.totals[name] = max(previous, total)
+        if not any(counters.values()):
+            return
+        values = {**attribution.row, "last_seen": now}
+        if capture and attribution.capture_id == capture["id"]:
+            capture_id = attribution.capture_id
             self.session_batch.append((capture_id, seen_ms, {**values, **counters}))
-        if general:
+        if general and attribution.general:
             self.history_batch.append((now, {**values, **counters}))
-            row = self.batch.setdefault(key, {**values, **dict.fromkeys(COUNTERS, 0)})
-            row.update(source=source, path=path, last_seen=now)
-            row["first_seen"] = min(row["first_seen"], first_seen)
+            row = self.batch.setdefault(values["key"], {**values, **dict.fromkeys(COUNTERS, 0)})
+            row.update(source=source, path=values["path"], last_seen=now)
+            row["first_seen"] = min(row["first_seen"], values["first_seen"])
             for name in COUNTERS:
                 row[name] += counters[name]
 

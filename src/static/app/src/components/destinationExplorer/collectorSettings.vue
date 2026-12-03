@@ -101,7 +101,7 @@ function clearDomains() {
 				{{ status.lostEvents }} conntrack buffer overflows detected. Totals may be incomplete.
 			</p>
 			<p v-if="status.expiredAttribution" class="text-warning-emphasis mb-0 mt-2">
-				The active-flow limit was reached. The oldest flows may lack byte and packet totals.
+				The active-flow limit was reached. Some connections may be missing from the totals.
 			</p>
 		</div>
 

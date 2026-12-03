@@ -40,7 +40,7 @@ const preview = ref(null);
 const ruleError = ref("");
 const searchInput = ref(null);
 const drawerClose = ref(null);
-const autoRefresh = ref(0);
+const autoRefresh = ref(10);
 const busy = ref(false);
 const loading = ref(false);
 const settingBusy = ref(false);
@@ -421,8 +421,10 @@ async function copy(value) {
 watch(() => route.fullPath, changed);
 watch(autoRefresh, seconds => {
 	clearInterval(tick);
-	if (seconds) tick = setInterval(() => load(page.value, true), seconds * 1000);
-});
+	if (seconds) tick = setInterval(() => {
+		if (status.value?.running && !loading.value) void load(page.value, true);
+	}, seconds * 1000);
+}, {immediate: true});
 onMounted(() => {
 	changed();
 	void Promise.all([refreshStatus(), refreshPrefs(), refreshRules()]);

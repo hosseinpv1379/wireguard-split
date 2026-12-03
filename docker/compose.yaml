@@ -36,8 +36,8 @@ services:
       - NET_ADMIN
     sysctls:
       net.ipv4.ip_forward: "1"
-      # Uncomment for destination collector byte and packet counters if supported by the host.
-      # net.netfilter.nf_conntrack_acct: "1"
+      # Required for live destination collector byte and packet counters.
+      net.netfilter.nf_conntrack_acct: "1"
 
 # The following configuration is linked to the above default volumes.
 volumes:
