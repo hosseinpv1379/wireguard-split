@@ -199,9 +199,13 @@ onUnmounted(() => clearInterval(timer));
 							<button type="button" class="btn btn-sm btn-outline-primary" :disabled="!!active || busy" @click="openCapture(item.name)">
 								{{ t("Capture session for a game") }}
 							</button>
-							<button type="button" class="btn btn-sm btn-outline-secondary" disabled>{{ t("Create split rule from this") }}</button>
+							<RouterLink v-if="item.confidence === 'verified' && item.protocols.some(entry => entry.ports.length)"
+								:to="{name: 'Split Tunnel Rules', query: {game: item.id}}" class="btn btn-sm btn-outline-secondary">
+								{{ t("Create split rule from this") }}
+							</RouterLink>
+							<button v-else type="button" class="btn btn-sm btn-outline-secondary" disabled>{{ t("Create split rule from this") }}</button>
 						</div>
-						<small class="text-body-secondary mt-2">{{ t("TODO: Create from ports requires Task 4") }}</small>
+						<small v-if="item.confidence !== 'verified'" class="text-body-secondary mt-2">{{ t("No verified port list") }}</small>
 					</article>
 				</div>
 			</div>

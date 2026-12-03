@@ -1,564 +1,723 @@
 <script setup>
-import {computed, onMounted, onUnmounted, ref, watch} from "vue";
+import {computed, nextTick, onMounted, onUnmounted, ref, watch} from "vue";
 import {useRoute, useRouter} from "vue-router";
 import {fetchGet, fetchPost} from "@/utilities/fetch.js";
-import SplitTunnelTagPicker from "@/components/configurationComponents/splitTunnelTagPicker.vue";
-import LocaleText from "@/components/text/localeText.vue";
+import CollectorSettings from "@/components/destinationExplorer/collectorSettings.vue";
+import ExplorerTable from "@/components/destinationExplorer/explorerTable.vue";
+import RuleDialog from "@/components/destinationExplorer/ruleDialog.vue";
+import {clientKey, columns, refKey, useExplorerText, views} from "@/components/destinationExplorer/text.js";
 
+const {t, rtl, size, localTime} = useExplorerText();
 const endpoint = "/api/collectedDestinations";
 const route = useRoute();
 const router = useRouter();
 const sessionId = computed(() => typeof route.query.session === "string" ? route.query.session : "");
-const gamingSession = ref(null);
-const sessionPaths = ref([]);
-const settingsFields = ["enabled", "hours", "flushSeconds", "retentionDays", "maxRows", "enrich"];
 const status = ref(null);
-const settings = ref(null);
-const dnsSettings = ref(null);
-const editing = ref(false);
-const filters = ref({client: "", recentHours: 0, protocol: "", path: "", portFrom: "", portTo: "", minTraffic: 0,
-	minConnections: 0, uncovered: false, group: "ip", sort: "traffic", from: "", until: "", domain: ""});
-const applied = ref({});
+const split = ref({interfaces: {}, rules: [], tags: []});
+const guide = ref({sessions: [], clients: []});
+const prefs = ref({presets: [], ignored: []});
+const initial = {client: null, protocol: "", tag: "", rule: "", path: "", coverage: "", domain: "", ip: "", search: "",
+	port: null, portFrom: null, portTo: null, minutes: 0, from: 0, until: 0, minTraffic: 0, minConnections: 0, minClients: 0,
+	sort: "traffic", subnet: "24", showIgnored: false, baseline: 0, compare: ""};
+const draft = ref({...initial});
+const applied = ref({...initial});
+const view = ref("flat");
 const rows = ref([]);
 const total = ref(0);
+const duration = ref(null);
 const page = ref(1);
-const selected = ref(new Map());
-const message = ref("");
-const error = ref("");
-const busy = ref(false);
+const pageSize = ref(50);
+const gamingSession = ref(null);
+const sessionPaths = ref([]);
+const selection = ref(new Map());
+const expanded = ref(new Map());
+const suggestions = ref(null);
+const drawer = ref(null);
 const rule = ref(null);
-const ruleDomain = ref("");
-const split = ref({rules: [], interfaces: {}, tags: []});
-const tagSelection = ref("");
-const tagDraft = ref({});
-const clientSearch = ref("");
-let timer;
-let polling = false;
+const ruleArea = ref(null);
+const preview = ref(null);
+const ruleError = ref("");
+const searchInput = ref(null);
+const drawerClose = ref(null);
+const autoRefresh = ref(0);
+const busy = ref(false);
+const loading = ref(false);
+const settingBusy = ref(false);
+const notice = ref("");
+const error = ref("");
+const preset = ref("");
+const showCapture = ref(false);
+const capture = ref({game: "", client: ""});
+const chartMax = computed(() => Math.max(1, ...(drawer.value?.data?.series ?? []).map(point => point.traffic)));
+let revision = 0;
+let tick;
+let statusTick;
+let searchTick;
 
-const clientKey = client => JSON.stringify([client.ingress, client.peer]);
-const rowKey = row => JSON.stringify([row.destination, row.protocol, row.port]);
-const selectedDestinations = computed(() => [...new Set(selected.value.values())]);
-const dnsClients = computed(() => {
-	const known = new Map((status.value?.clients ?? []).map(client => [clientKey(client), client]));
-	for (const [ingress, peer] of status.value?.dns?.settings.excluded ?? []) {
-		const client = {ingress, peer, name: "Unavailable peer"};
-		if (!known.has(clientKey(client))) known.set(clientKey(client), client);
-	}
-	return [...known.values()].filter(client => `${client.name} ${client.ingress} ${client.peer}`.toLowerCase()
-		.includes(clientSearch.value.trim().toLowerCase()));
+let storedColumns = {};
+try { storedColumns = JSON.parse(localStorage.getItem("wgd-collector-columns") ?? "{}") ?? {}; } catch {}
+const order = ref([...new Set([...(Array.isArray(storedColumns.order) ? storedColumns.order.filter(key => key in columns) : []),
+	...Object.keys(columns)])]);
+const hidden = ref(Array.isArray(storedColumns.hidden) ? storedColumns.hidden.filter(key => key in columns && key !== "label") : []);
+const widths = ref(storedColumns.widths && typeof storedColumns.widths === "object" ? storedColumns.widths : {});
+const shown = computed(() => order.value.filter(key => !hidden.value.includes(key)
+	&& (view.value === "flat" || !["domains", "paths", "rules"].includes(key))));
+const flatColumns = computed(() => order.value.filter(key => !hidden.value.includes(key)));
+watch([order, hidden, widths], () => localStorage.setItem("wgd-collector-columns",
+	JSON.stringify({order: order.value, hidden: hidden.value, widths: widths.value})), {deep: true});
+
+const clients = computed(() => status.value?.clients ?? []);
+const paths = computed(() => [...new Set(["main", ...(sessionId.value ? sessionPaths.value : status.value?.observedPaths ?? []),
+	...Object.keys(split.value.interfaces ?? {})])]);
+const activeCapture = computed(() => guide.value.sessions.find(item => item.ended_at === null));
+const pages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)));
+const clientFilter = computed({
+	get: () => draft.value.client ? JSON.stringify(draft.value.client) : "",
+	set: value => draft.value.client = value ? JSON.parse(value) : null,
 });
-const visibleClients = computed(() => (status.value?.clients ?? []).filter(client =>
-	`${client.name} ${client.ingress}`.toLowerCase().includes(clientSearch.value.trim().toLowerCase())));
-const ingressOptions = computed(() => Object.keys(split.value.interfaces).filter(name => split.value.interfaces[name].managed));
-const targetOptions = computed(() => Object.keys(split.value.interfaces).filter(name => name !== rule.value?.ingress));
-const rulePeers = computed(() => Object.values(split.value.interfaces[rule.value?.ingress]?.peers ?? {}));
-const observedPaths = computed(() => sessionId.value ? sessionPaths.value : status.value?.observedPaths ?? []);
-const byDomain = computed(() => applied.value.group === "domain");
-const pages = computed(() => Math.max(1, Math.ceil(total.value / 50)));
+const timeFilter = computed({
+	get: () => (draft.value.from || draft.value.until) ? "custom" : String(draft.value.minutes),
+	set: value => {
+		draft.value.minutes = value === "custom" ? 0 : Number(value);
+		if (value === "custom") {
+			draft.value.from = Math.floor(Date.now() / 1000) - 3600;
+			draft.value.until = Math.floor(Date.now() / 1000);
+		} else {
+			draft.value.from = 0;
+			draft.value.until = 0;
+		}
+	},
+});
 
-function localTime(value) {
-	return value ? new Date(value * 1000).toLocaleString() : "—";
+function context() {
+	return {filters: applied.value, view: view.value, ...(sessionId.value ? {session: sessionId.value} : {})};
 }
 
-function size(value) {
-	if (value === undefined || value === null) return "—";
-	if (value < 1024) return `${value} B`;
-	const unit = Math.min(Math.floor(Math.log(value) / Math.log(1024)), 4);
-	return `${(value / 1024 ** unit).toFixed(1)} ${["B", "KiB", "MiB", "GiB", "TiB"][unit]}`;
+async function request(action, data = {}) {
+	let result = null;
+	await fetchPost(`${endpoint}/explore/${action}`, data, response => result = response);
+	return result;
 }
 
 async function refreshStatus() {
-	if (polling) return;
-	polling = true;
+	if (settingBusy.value) return;
+	settingBusy.value = true;
 	try {
 		await fetchGet(`${endpoint}/status`, {}, result => {
-			if (!result.status) {
-				error.value = result.message;
-				return;
-			}
-			status.value = result.data;
-			if (!editing.value) {
-				settings.value = Object.fromEntries(settingsFields.map(key => [key, result.data.settings[key]]));
-				if (result.data.dns) {
-					const dns = result.data.dns.settings;
-					dnsSettings.value = {...dns, interfaces: [...dns.interfaces], excluded: dns.excluded.map(item => JSON.stringify(item))};
-				}
-				const known = new Set(result.data.clients.map(clientKey));
-				settings.value.excluded = result.data.settings.excluded.map(item => JSON.stringify(item)).filter(key => known.has(key));
-			}
+			if (result.status) status.value = result.data;
+		});
+		await fetchGet("/api/gamingGuide", {}, result => {
+			if (result.status) guide.value = result.data;
 		});
 	} finally {
-		polling = false;
+		settingBusy.value = false;
 	}
 }
 
-async function post(action, data, onSuccess) {
-	if (busy.value) return;
+async function refreshRules() {
+	await fetchGet("/api/splitTunnelRules", {}, result => {
+		if (result.status) split.value = result.data;
+		else error.value = result.message;
+	});
+}
+
+async function refreshPrefs() {
+	const response = await request("prefs");
+	if (response?.status) prefs.value = response.data;
+}
+
+async function load(newPage = page.value, soft = false) {
+	if (loading.value && soft) return;
+	const requestVersion = ++revision;
+	loading.value = true;
+	try {
+		const response = await request("list", {...context(), page: newPage});
+		if (requestVersion !== revision || !response) return;
+		if (!response.status) {
+			error.value = response.message;
+			return;
+		}
+		const result = response.data;
+		rows.value = result.rows;
+		total.value = result.total;
+		duration.value = result.queryMs;
+		page.value = newPage;
+		pageSize.value = result.pageSize;
+		gamingSession.value = result.session ?? null;
+		sessionPaths.value = result.sessionPaths ?? [];
+		if (page.value > pages.value) return load(pages.value);
+		if (soft) {
+			for (const row of rows.value) {
+				const group = {view: view.value, key: row.key};
+				const state = expanded.value.get(refKey(group));
+				if (state && !state.loading) void loadMembers(group, state.page);
+			}
+		}
+	} finally {
+		if (requestVersion === revision) loading.value = false;
+	}
+}
+
+function dateValue(value) {
+	if (!value) return "";
+	const date = new Date(value * 1000);
+	if (!Number.isFinite(date.getTime())) return "";
+	return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+function setDate(field, value) {
+	draft.value[field] = value ? Math.floor(new Date(value).getTime() / 1000) : 0;
+}
+
+function readUrl() {
+	let saved = {};
+	try {
+		const parsed = JSON.parse(typeof route.query.filters === "string" ? route.query.filters : "{}");
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			saved = Object.fromEntries(Object.entries(parsed).filter(([key]) => Object.hasOwn(initial, key)));
+		}
+	} catch {}
+	return {filters: {...initial, ...saved}, view: Object.hasOwn(views, route.query.view) ? route.query.view : "flat"};
+}
+
+function updateQuery(filters, tab = view.value) {
+	const compact = Object.fromEntries(Object.entries(filters).filter(([key, value]) => value !== initial[key]));
+	return router.replace({query: {...(sessionId.value ? {session: sessionId.value} : {}),
+		...(tab !== "flat" ? {view: tab} : {}), ...(Object.keys(compact).length ? {filters: JSON.stringify(compact)} : {})}});
+}
+
+function changed() {
+	const next = readUrl();
+	view.value = next.view;
+	draft.value = {...next.filters};
+	applied.value = next.filters;
+	rows.value = [];
+	total.value = 0;
+	error.value = "";
+	selection.value.clear();
+	expanded.value.clear();
+	suggestions.value = null;
+	rule.value = null;
+	drawer.value = null;
+	void load(1);
+}
+
+function applyFilters() {
+	const values = {...draft.value};
+	for (const field of ["port", "portFrom", "portTo", "minTraffic", "minConnections", "minClients", "baseline"]) {
+		const value = values[field];
+		values[field] = value === "" || value === null ? (field.startsWith("port") ? null : 0) : Number(value);
+	}
+	return updateQuery(values);
+}
+
+function quickSearch() {
+	clearTimeout(searchTick);
+	searchTick = setTimeout(() => updateQuery({...applied.value, search: draft.value.search}), 350);
+}
+
+function changeSelection(refs, checked) {
+	for (const ref of (Array.isArray(refs) ? refs : [refs])) {
+		if (checked) selection.value.set(refKey(ref), ref);
+		else selection.value.delete(refKey(ref));
+	}
+}
+
+async function loadMembers(group, newPage = 1) {
+	const key = refKey(group);
+	const prior = expanded.value.get(key) ?? {rows: [], total: 0, page: 1};
+	const token = Symbol();
+	const state = {...prior, loading: true, token};
+	expanded.value.set(key, state);
+	const response = await request("list", {...context(), page: newPage, view: "flat", within: group});
+	if (expanded.value.get(key)?.token !== token) return;
+	expanded.value.set(key, response?.status ? {...response.data, page: newPage, loading: false}
+		: {...prior, loading: false, error: response?.message});
+}
+
+function toggleMembers(group) {
+	const key = refKey(group);
+	if (expanded.value.has(key)) expanded.value.delete(key);
+	else void loadMembers(group);
+}
+
+function drill(client) {
+	return updateQuery({...applied.value, client}, "flat");
+}
+
+async function detail(ref) {
+	const ip = ref.key[0];
+	drawer.value = {ref, loading: true};
+	const response = await request("detail", {...context(), ip});
+	if (ref !== drawer.value?.ref && refKey(ref) !== (drawer.value ? refKey(drawer.value.ref) : "")) return;
+	drawer.value = {ref, data: response?.data, error: response?.status ? "" : response?.message};
+	drawerClose.value?.focus();
+}
+
+async function mutation(action, data, message) {
+	if (busy.value) return null;
 	busy.value = true;
-	message.value = "";
 	error.value = "";
 	try {
-		await fetchPost(`${endpoint}/${action}`, data, result => {
-			if (result.status) onSuccess(result.data);
-			else error.value = result.message;
-		});
+		const response = await request(action, data);
+		if (response?.status) {
+			notice.value = message ? t(message) : "";
+			return response.data ?? true;
+		}
+		error.value = response?.message ?? t("Request failed");
+		return null;
 	} finally {
 		busy.value = false;
 	}
 }
 
-async function load(newPage = 1) {
-	if (busy.value) return;
-	const session = sessionId.value;
-	await post("list", {filters: applied.value, page: newPage, ...(session ? {session} : {})}, data => {
-		if (session !== sessionId.value) return;
-		rows.value = data.rows;
-		total.value = data.total;
-		page.value = newPage;
-		gamingSession.value = data.session ?? null;
-		sessionPaths.value = data.sessionPaths ?? [];
-	});
-	if (session !== sessionId.value) await load();
-}
-
-function applyFilters() {
-	const portFrom = filters.value.portFrom === "" ? null : Number(filters.value.portFrom);
-	const portTo = filters.value.portTo === "" ? null : Number(filters.value.portTo);
-	if (portFrom !== null && portTo !== null && portFrom > portTo) {
-		error.value = "The first port must be less than or equal to the last port.";
-		return;
+async function managePreset(action, name) {
+	const data = action === "savePreset" ? {name: name.trim(), value: {filters: applied.value, view: view.value}} : {name};
+	const result = await mutation(action, data, action === "savePreset" ? "Preset saved" : "Preset deleted");
+	if (result) {
+		prefs.value = result;
+		preset.value = "";
 	}
-	applied.value = {...filters.value,
-		client: !sessionId.value && filters.value.client ? JSON.parse(filters.value.client) : null,
-		recentHours: sessionId.value ? 0 : Number(filters.value.recentHours),
-		minTraffic: Number(filters.value.minTraffic),
-		minConnections: Number(filters.value.minConnections),
-		portFrom,
-		portTo,
-		from: !sessionId.value && filters.value.from ? Math.floor(new Date(filters.value.from).getTime() / 1000) : 0,
-		until: !sessionId.value && filters.value.until ? Math.floor(new Date(filters.value.until).getTime() / 1000) : 0
-	};
-	selected.value.clear();
-	return load();
 }
 
-function selectRow(row, checked) {
-	if (checked) selected.value.set(rowKey(row), row.destination);
-	else selected.value.delete(rowKey(row));
+async function ignore(refs) {
+	const result = await mutation("ignore", {...context(), selection: refs ?? [...selection.value.values()]}, "Destinations hidden");
+	if (result !== null) {
+		drawer.value = null;
+		selection.value.clear();
+		await Promise.all([load(), refreshPrefs()]);
+	}
 }
 
-async function saveSettings() {
-	await post("settings", {...settings.value, excluded: settings.value.excluded.map(item => JSON.parse(item))}, () => {
-		editing.value = false;
-		message.value = "Collector settings saved.";
-	});
-	await refreshStatus();
-}
-
-async function saveDNSSettings() {
-	await post("dnsSettings", {...dnsSettings.value, excluded: dnsSettings.value.excluded.map(item => JSON.parse(item))}, () => {
-		editing.value = false;
-		message.value = "DNS settings saved.";
-	});
-	await refreshStatus();
-}
-
-async function clearDomains() {
-	if (!window.confirm("Permanently delete all recorded domain mappings? New answers can be saved if logging stays enabled.")) return;
-	let cleared = false;
-	await post("clearDomains", {confirm: true}, () => {
-		cleared = true;
-		selected.value.clear();
-		rule.value = null;
-		rows.value = [];
-		total.value = 0;
-	});
-	if (cleared) {
+async function unignore(name) {
+	const result = await mutation("unignore", {name}, "Destination restored");
+	if (result) {
+		prefs.value = result;
 		await load();
-		if (!error.value) message.value = "Recorded domain mappings deleted.";
 	}
 }
 
-async function clearData() {
-	if (!window.confirm("Permanently delete all collected destination data and gaming sessions?")) return;
-	await post("clear", {confirm: true}, () => {
-		selected.value.clear();
-		rows.value = [];
-		total.value = 0;
-		page.value = 1;
-		message.value = "Collected data deleted.";
-		if (sessionId.value) router.replace({name: "Collected Destinations"});
-	});
-	await refreshStatus();
+async function suggest() {
+	const result = await mutation("suggest", context());
+	if (result) suggestions.value = result;
 }
 
-function download(format) {
-	const session = sessionId.value;
-	return post("export", {filters: applied.value, format, ...(session ? {session} : {})}, data => {
-		const url = URL.createObjectURL(new Blob([data], {type: format === "csv" ? "text/csv" : "text/plain"}));
-		const link = document.createElement("a");
-		link.href = url;
-		link.download = `${session ? 'gaming-session' : 'collected-destinations'}.${format}`;
-		link.click();
-		setTimeout(() => URL.revokeObjectURL(url), 1000);
-	});
+async function openRule(mode, refs = [...selection.value.values()], match) {
+	if (!refs.length) return;
+	await refreshRules();
+	preview.value = null;
+	ruleError.value = "";
+	rule.value = {mode, refs, match};
+	await nextTick();
+	ruleArea.value?.scrollIntoView({block: "start"});
 }
 
-async function chooseRule(domain = "") {
-	await fetchGet("/api/splitTunnelRules", {}, result => {
-		if (!result.status) {
-			error.value = result.message;
+async function ruleAction(action, options) {
+	if (!rule.value || busy.value) return;
+	busy.value = true;
+	ruleError.value = "";
+	try {
+		const response = await request(action, {...context(), options, selection: rule.value.refs,
+			...(action === "apply" ? {token: preview.value?.token} : {})});
+		if (!response?.status) {
+			ruleError.value = response?.message ?? t("Request failed");
+			if (action === "apply") preview.value = null;
 			return;
 		}
-		split.value = result.data;
-		ruleDomain.value = domain;
-		tagSelection.value = "";
-		tagDraft.value = {name: "", color: "", note: ""};
-		const session = gamingSession.value;
-		const ingress = session?.ingress ?? applied.value.client?.[0] ?? ingressOptions.value[0] ?? "";
-		const peers = session && split.value.interfaces[ingress]?.peers?.[session.peer] ? [session.peer] : [];
-		rule.value = {existing: "", ingress, target: "", scope: session ? "selected" : "all", peers, enabled: true, note: ""};
-	});
-}
-
-function saveRule() {
-	const {existing, ...fields} = rule.value;
-	const values = existing ? {existing} : fields;
-	const tag = {};
-	if (tagSelection.value === "new") {
-		tag.new_tag = {...tagDraft.value, color: tagDraft.value.color || null};
-	} else if (tagSelection.value !== "inherit") {
-		tag.tag_id = tagSelection.value || null;
+		if (action === "preview") preview.value = response.data;
+		else {
+			rule.value = null;
+			selection.value.clear();
+			notice.value = t("Split tunnel rules saved");
+			await Promise.all([load(), refreshRules()]);
+		}
+	} finally {
+		busy.value = false;
 	}
-	const addresses = ruleDomain.value ? {domain: ruleDomain.value} : {destinations: selectedDestinations.value.join("\n")};
-	return post("add", {...values, ...tag, ...addresses}, () => {
-		rule.value = null;
-		selected.value.clear();
-		message.value = "Split tunnel rules saved.";
-	});
 }
 
-watch(sessionId, () => {
-	applied.value = {};
-	gamingSession.value = null;
-	sessionPaths.value = [];
-	rows.value = [];
-	total.value = 0;
-	rule.value = null;
-	selected.value.clear();
-	load();
-});
+async function download(format) {
+	const data = await mutation("export", {...context(), format});
+	if (data === null) return;
+	const url = URL.createObjectURL(new Blob([data === true ? "" : data], {type: format === "csv" ? "text/csv" : "text/plain"}));
+	const anchor = document.createElement("a");
+	anchor.href = url;
+	anchor.download = `collected-${view.value}.${format}`;
+	anchor.click();
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
-onMounted(() => {
-	refreshStatus();
-	load();
-	timer = setInterval(refreshStatus, 5000);
+async function sessionAction(action, values) {
+	if (busy.value) return;
+	busy.value = true;
+	try {
+		await fetchPost(`/api/gamingGuide/session/${action}`, values, result => {
+			if (!result.status) {
+				error.value = result.message;
+				return;
+			}
+			if (action === "start") {
+				showCapture.value = false;
+				router.replace({query: {session: result.data.id}});
+			}
+		});
+		await refreshStatus();
+		if (action === "stop") await load();
+		if (action === "delete" && values.id === sessionId.value) router.replace({query: {}});
+	} finally {
+		busy.value = false;
+	}
+}
+
+function windowConfirmDelete(id) {
+	if (window.confirm(t("Delete this gaming session and its captured destinations?"))) {
+		return sessionAction("delete", {id, confirm: true});
+	}
+}
+
+function moveColumn(key, offset) {
+	const index = order.value.indexOf(key);
+	if (index + offset < 0 || index + offset >= order.value.length) return;
+	const next = [...order.value];
+	next.splice(index, 1);
+	next.splice(index + offset, 0, key);
+	order.value = next;
+}
+
+function keyboard(event) {
+	if (event.key === "Escape") {
+		if (drawer.value) drawer.value = null;
+		else selection.value.clear();
+		return;
+	}
+	if (event.target.closest?.("input,textarea,select,[contenteditable=true]")) return;
+	if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+		event.preventDefault();
+		changeSelection(rows.value.map(row => ({view: view.value, key: row.key})), true);
+	} else if (event.key === "/") {
+		event.preventDefault();
+		searchInput.value?.focus();
+	}
+}
+
+async function copy(value) {
+	try {
+		await navigator.clipboard.writeText(value);
+		notice.value = t("Copied");
+	} catch {
+		const input = document.createElement("textarea");
+		input.value = value;
+		document.body.append(input);
+		input.select();
+		notice.value = document.execCommand("copy") ? t("Copied") : "";
+		input.remove();
+	}
+}
+
+watch(() => route.fullPath, changed);
+watch(autoRefresh, seconds => {
+	clearInterval(tick);
+	if (seconds) tick = setInterval(() => load(page.value, true), seconds * 1000);
 });
-onUnmounted(() => clearInterval(timer));
+onMounted(() => {
+	changed();
+	void Promise.all([refreshStatus(), refreshPrefs(), refreshRules()]);
+	statusTick = setInterval(refreshStatus, 5000);
+	window.addEventListener("keydown", keyboard);
+});
+onUnmounted(() => {
+	clearInterval(tick);
+	clearInterval(statusTick);
+	clearTimeout(searchTick);
+	window.removeEventListener("keydown", keyboard);
+});
 </script>
 
 <template>
-	<section class="container-fluid py-3">
-		<h2 class="h4 mb-3"><LocaleText t="Collected Destinations" /></h2>
+	<section class="container-fluid py-3" :dir="rtl ? 'rtl' : 'ltr'">
+		<h2 class="h4 mb-3">{{ t("Collected Destinations") }}</h2>
 		<div v-if="error" class="alert alert-danger" role="alert">{{ error }}</div>
-		<div v-if="message" class="alert alert-success" role="status">{{ message }}</div>
+		<div v-if="notice" class="alert alert-success" role="status">{{ notice }}</div>
+		<CollectorSettings :status="status" @status="refreshStatus" @dns-cleared="load()"
+			@clear="selection.clear(); refreshPrefs(); sessionId ? router.replace({query: {}}) : load(1); refreshStatus()" />
 
-		<div v-if="sessionId" class="card card-body mb-3">
-			<div class="d-flex flex-wrap gap-2 justify-content-between align-items-start">
-				<div>
-					<strong v-if="gamingSession">{{ gamingSession.game }}</strong>
-					<div v-if="gamingSession" class="small text-body-secondary">
-						{{ gamingSession.peer_name }} ({{ gamingSession.ingress }}) · {{ localTime(gamingSession.started_at / 1000) }} –
-						<span v-if="gamingSession.ended_at">{{ localTime(gamingSession.ended_at / 1000) }}</span>
-						<LocaleText v-else t="Capture in progress" />
-					</div>
-					<small class="text-body-secondary"><LocaleText t="Only destinations recorded for the selected client during this session are shown" /></small>
-				</div>
-				<RouterLink :to="{name: 'Gaming Guide'}" class="btn btn-sm btn-outline-secondary"><LocaleText t="Gaming Guide" /></RouterLink>
+		<section class="card card-body mb-3">
+			<div class="d-flex flex-wrap gap-2 align-items-center">
+				<button class="btn btn-sm btn-primary" @click="showCapture = !showCapture" :disabled="!!activeCapture">{{ t("Start session") }}</button>
+				<button v-if="activeCapture" type="button" class="btn btn-sm btn-outline-danger" :disabled="busy"
+					@click="sessionAction('stop', {id: activeCapture.id})">{{ t("Stop capture") }} · {{ activeCapture.game }}</button>
+				<span v-if="activeCapture" role="status" class="small">{{ guide.ready === activeCapture.id ? t("Capture is ready") : t("Waiting for the Collector and test client") }}</span>
+				<label class="d-flex align-items-center gap-2">{{ t("Session") }}
+					<select class="form-select form-select-sm" :value="sessionId"
+						@change="router.replace({query: $event.target.value ? {session: $event.target.value} : {}})">
+						<option value="">{{ t("All activity") }}</option>
+						<option v-for="item in guide.sessions" :key="item.id" :value="item.id">{{ item.game }} · {{ localTime(item.started_at / 1000) }}</option>
+					</select>
+				</label>
+				<button v-if="gamingSession?.ended_at" class="btn btn-sm btn-outline-danger" :disabled="busy"
+					@click="windowConfirmDelete(gamingSession.id)">{{ t("Delete session") }}</button>
 			</div>
-		</div>
+			<form v-if="showCapture && !activeCapture" class="row g-2 align-items-end mt-1"
+				@submit.prevent="sessionAction('start', {game: capture.game, client: JSON.parse(capture.client)})">
+				<label class="col-sm-4">{{ t("Game or app name") }}<input v-model.trim="capture.game" class="form-control" required maxlength="120"></label>
+				<label class="col-sm-4">{{ t("Test client") }}
+					<select v-model="capture.client" class="form-select" required>
+						<option value="" disabled>{{ t("Choose a test client.") }}</option>
+						<option v-for="peer in guide.clients" :key="clientKey(peer)" :value="clientKey(peer)">{{ peer.name }} ({{ peer.ingress }})</option>
+					</select>
+				</label>
+				<div class="col-auto"><button type="submit" class="btn btn-primary" :disabled="busy || !capture.client || !capture.game">{{ t("Start capture") }}</button></div>
+			</form>
+			<div v-if="gamingSession" class="row g-2 mt-1 align-items-end">
+				<span class="col-12 small">{{ gamingSession.peer_name }} ({{ gamingSession.ingress }}) · {{ localTime(gamingSession.started_at / 1000) }} – {{ gamingSession.ended_at ? localTime(gamingSession.ended_at / 1000) : t("Capture in progress") }}</span>
+				<label class="col-sm-5">{{ t("Exclude previous activity (minutes, 0 to show all)") }}
+					<input v-model.number="draft.baseline" class="form-control form-control-sm" type="number" min="0" max="129600" @change="applyFilters">
+				</label>
+				<label class="col-sm-5">{{ t("Show what is new compared with") }}
+					<select v-model="draft.compare" class="form-select form-select-sm" @change="applyFilters">
+						<option value="">{{ t("No comparison") }}</option>
+						<option v-for="item in guide.sessions.filter(item => item.id !== sessionId)" :key="item.id" :value="item.id">{{ item.game }} · {{ localTime(item.started_at / 1000) }}</option>
+					</select>
+				</label>
+				<small class="col-12 text-body-secondary">{{ t("Baseline requires retained activity from before the session") }}</small>
+			</div>
+		</section>
 
-		<div v-if="status" class="card card-body mb-3">
-			<div class="d-flex flex-wrap gap-3 align-items-center">
-				<strong :class="status.running ? 'text-success' : 'text-body-secondary'">{{ status.running ? 'Running' : 'Stopped' }}</strong>
-				<span v-if="status.running">{{ status.accounting ? 'Accounting on' : 'Connection counts only' }}</span>
-				<span>Last flush {{ localTime(status.lastFlush) }}</span>
-				<span>{{ status.rows.toLocaleString() }} rows · {{ status.sizeEstimated ? '~' : '' }}{{ size(status.sizeBytes) }}</span>
-				<span v-if="status.settings.expires">Stops {{ localTime(status.settings.expires) }}</span>
-				<button class="btn btn-sm btn-outline-secondary ms-auto" @click="editing = !editing">Collector settings</button>
-			</div>
-			<p v-if="status.error" class="text-danger mb-0 mt-2">{{ status.error }}</p>
-			<div v-if="status.dns?.settings.resolver" class="mt-2">
-				<p v-if="status.dns.error" class="text-warning-emphasis mb-1">{{ status.dns.error }}</p>
-				<p v-if="Object.keys(status.dns.listeners).length" class="mb-1">
-					Set DNS manually in the client configuration and keep this resolver enabled while clients use it.
-				</p>
-				<div v-for="(addresses, name) in status.dns.listeners" :key="name">
-					<strong>{{ name }}</strong> · <code>{{ addresses.join(', ') }}</code>
-				</div>
-				<small>Domain logging {{ status.dns.settings.enabled ? 'on' : 'off' }}. DoH, DoT and other DNS resolvers bypass logging.</small>
-			</div>
-			<p v-if="status.warning" class="text-warning-emphasis mb-0 mt-2">{{ status.warning }}</p>
-			<p v-if="status.lostEvents" class="text-warning-emphasis mb-0 mt-2">
-				{{ status.lostEvents }} conntrack buffer overflows detected. Totals may be incomplete.
-			</p>
-			<p v-if="status.expiredAttribution" class="text-warning-emphasis mb-0 mt-2">
-				The active-flow limit was reached. The oldest flows may lack byte and packet totals.
-			</p>
-		</div>
-
-		<form v-if="editing && settings" class="card card-body mb-3" @submit.prevent="saveSettings">
-			<div class="row g-3">
-				<label class="col-md-3">
-					<input v-model="settings.enabled" type="checkbox" class="form-check-input me-2"> Enable collector
-				</label>
-				<label class="col-md-3">Collect for (hours, 0 for continuous)
-					<input v-model.number="settings.hours" type="number" min="0" max="720" required class="form-control">
-				</label>
-				<label class="col-md-2">Retention (days)
-					<input v-model.number="settings.retentionDays" type="number" min="1" max="90" required class="form-control">
-				</label>
-				<label class="col-md-2">Flush (seconds)
-					<input v-model.number="settings.flushSeconds" type="number" min="5" max="600" required class="form-control">
-				</label>
-				<label class="col-md-2">Maximum rows
-					<input v-model.number="settings.maxRows" type="number" min="100" max="50000" required class="form-control">
-				</label>
-				<label class="col-12">
-					<input v-model="settings.enrich" type="checkbox" class="form-check-input me-2"> Show cached DNS and local GeoIP information
-				</label>
-				<fieldset class="col-12">
-					<legend class="fs-6">Excluded clients</legend>
-					<input v-model="clientSearch" type="search" class="form-control mb-2" placeholder="Find a client" aria-label="Find a client to exclude">
-					<div class="border rounded overflow-auto p-2" style="max-height: 9rem">
-						<label v-for="client in visibleClients" :key="clientKey(client)" class="d-block">
-							<input v-model="settings.excluded" type="checkbox" class="form-check-input me-2" :value="clientKey(client)">
-							{{ client.name }} ({{ client.ingress }})
-						</label>
-						<span v-if="!visibleClients.length" class="text-body-secondary">No matching clients.</span>
-					</div>
-				</fieldset>
-			</div>
-			<div class="d-flex flex-wrap gap-2 mt-3">
-				<button class="btn btn-primary" :disabled="busy" type="submit">Save settings</button>
-				<button class="btn btn-outline-danger ms-auto" :disabled="busy" type="button" @click="clearData">Delete all collected data</button>
-			</div>
-		</form>
-
-		<form v-if="editing && dnsSettings" class="card card-body mb-3" @submit.prevent="saveDNSSettings">
-			<h3 class="h6">Tunnel DNS and domain logging</h3>
-			<p class="text-body-secondary">
-				Logging records which domains individual VPN clients resolve and when. Enable it only when appropriate,
-				and exclude clients whose DNS activity should stay private. Clients using DoH, DoT or another resolver will not be recorded.
-			</p>
-			<div class="row g-3">
-				<label class="col-md-4">
-					<input v-model="dnsSettings.resolver" class="form-check-input me-2" type="checkbox"
-						@change="!dnsSettings.resolver && (dnsSettings.enabled = false)"> Enable tunnel DNS resolver
-				</label>
-				<label class="col-md-4">
-					<input v-model="dnsSettings.enabled" class="form-check-input me-2" type="checkbox" :disabled="!dnsSettings.resolver"> Log resolved domains
-				</label>
-				<label class="col-md-4">Domain retention (days)
-					<input v-model.number="dnsSettings.retentionDays" type="number" min="1" max="90" required class="form-control">
-				</label>
-				<fieldset class="col-md-6">
-					<legend class="fs-6">Client interfaces serving DNS</legend>
-					<label v-for="name in status?.dns?.interfaces" :key="name" class="d-block">
-						<input v-model="dnsSettings.interfaces" :value="name" type="checkbox" class="form-check-input me-2">{{ name }}
-					</label>
-					<span v-if="!status?.dns?.interfaces.length" class="text-body-secondary">No managed interfaces.</span>
-				</fieldset>
-				<fieldset class="col-md-6">
-					<legend class="fs-6">Clients excluded from DNS logging</legend>
-					<input v-model="clientSearch" type="search" class="form-control mb-2"
-						placeholder="Find a client" aria-label="Find a client to exclude from DNS logging">
-					<div class="border rounded overflow-auto p-2" style="max-height: 9rem">
-						<label v-for="client in dnsClients" :key="clientKey(client)" class="d-block">
-							<input v-model="dnsSettings.excluded" :value="clientKey(client)" type="checkbox" class="form-check-input me-2">
-							{{ client.name }} ({{ client.ingress }})
-						</label>
-						<span v-if="!dnsClients.length" class="text-body-secondary">No matching clients.</span>
-					</div>
-				</fieldset>
-			</div>
-			<div class="d-flex flex-wrap gap-2 mt-3">
-				<button class="btn btn-primary" :disabled="busy || (dnsSettings.resolver && !dnsSettings.interfaces.length)">Save DNS settings</button>
-				<button class="btn btn-outline-danger ms-auto" type="button" :disabled="busy" @click="clearDomains">Delete all domain data</button>
-			</div>
-		</form>
+		<nav class="nav nav-tabs mb-3" :aria-label="t('Destination views')">
+			<button v-for="(label, tab) in views" :key="tab" class="nav-link" :class="{active: view === tab}"
+				:aria-current="view === tab ? 'page' : undefined" @click="updateQuery(applied, tab)">{{ t(label) }}</button>
+		</nav>
 
 		<form class="row g-2 align-items-end mb-3" @submit.prevent="applyFilters">
-			<label v-if="!sessionId" class="col-sm-6 col-lg">Client
-				<select v-model="filters.client" class="form-select">
-					<option value="">All clients</option>
-					<option v-for="client in status?.clients" :key="clientKey(client)" :value="clientKey(client)">{{ client.name }} ({{ client.ingress }})</option>
+			<label class="col-sm-6">{{ t("Quick search") }}
+				<input ref="searchInput" v-model="draft.search" class="form-control" type="search" maxlength="253"
+					:placeholder="t('IP, domain or rule note')" @input="quickSearch">
+			</label>
+			<label v-if="!sessionId" class="col-sm-3">{{ t("Client") }}
+				<select v-model="clientFilter" class="form-select">
+					<option value="">{{ t("All clients") }}</option>
+					<option v-for="peer in clients" :key="clientKey(peer)" :value="clientKey(peer)">{{ peer.name }} ({{ peer.ingress }})</option>
 				</select>
 			</label>
-			<label v-if="!sessionId" class="col-sm-3 col-lg">Last seen
-				<select v-model="filters.recentHours" class="form-select">
-					<option :value="0">All time</option><option :value="1">Last hour</option>
-					<option :value="24">Last day</option><option :value="168">Last week</option><option :value="720">Last month</option>
+			<label class="col-sm-3">{{ t("Time range") }}
+				<select v-model="timeFilter" class="form-select">
+					<option value="0">{{ t("All time") }}</option><option value="15">{{ t("Last 15 minutes") }}</option>
+					<option value="60">{{ t("Last hour") }}</option><option value="1440">{{ t("Last day") }}</option>
+					<option value="10080">{{ t("Last week") }}</option><option value="custom">{{ t("Custom") }}</option>
 				</select>
 			</label>
-			<label class="col-sm-3 col-lg">Protocol
-				<select v-model="filters.protocol" class="form-select">
-					<option value="">Any</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option>
+			<div v-if="timeFilter === 'custom'" class="col-12 d-flex flex-wrap gap-2">
+				<label>{{ t("From") }}<input type="datetime-local" class="form-control" :value="dateValue(draft.from)" @change="setDate('from', $event.target.value)"></label>
+				<label>{{ t("Until") }}<input type="datetime-local" class="form-control" :value="dateValue(draft.until)" @change="setDate('until', $event.target.value)"></label>
+			</div>
+			<label class="col-sm-3">{{ t("Protocol") }}
+				<select v-model="draft.protocol" class="form-select">
+					<option value="">{{ t("Any") }}</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="icmp">ICMP</option>
 				</select>
 			</label>
-			<label class="col-sm-3 col-lg">Observed path
-				<select v-model="filters.path" class="form-select">
-					<option value="">All paths</option>
-					<option v-if="filters.path && !observedPaths.includes(filters.path)" :value="filters.path">{{ filters.path }}</option>
-					<option v-for="path in observedPaths" :key="path" :value="path">{{ path }}</option>
+			<label class="col-sm-3">{{ t("Exact port") }}<input v-model.number="draft.port" type="number" min="0" max="65535" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Port from") }}<input v-model.number="draft.portFrom" type="number" min="0" max="65535" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Port to") }}<input v-model.number="draft.portTo" type="number" min="0" max="65535" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Observed path") }}
+				<select v-model="draft.path" class="form-select">
+					<option value="">{{ t("All paths") }}</option>
+					<option v-if="draft.path && !paths.includes(draft.path)" :value="draft.path">{{ draft.path }}</option>
+					<option v-for="path in paths" :key="path" :value="path">{{ path === "main" ? t("Main route") : path }}</option>
 				</select>
 			</label>
-			<label class="col-sm-3 col-lg">Port from
-				<input v-model.number="filters.portFrom" type="number" min="0" max="65535" class="form-control" placeholder="Any">
-			</label>
-			<label class="col-sm-3 col-lg">Port to
-				<input v-model.number="filters.portTo" type="number" min="0" max="65535" class="form-control" placeholder="Any">
-			</label>
-			<label class="col-sm-3 col-lg">Minimum bytes
-				<input v-model.number="filters.minTraffic" type="number" min="0" class="form-control">
-			</label>
-			<label class="col-sm-3 col-lg">Min. connections
-				<input v-model.number="filters.minConnections" type="number" min="0" class="form-control">
-			</label>
-			<label class="col-sm-3 col-lg">Domain
-				<input v-model.trim="filters.domain" type="search" maxlength="253" class="form-control" placeholder="example.com">
-			</label>
-			<label class="col-sm-3 col-lg">Group by
-				<select v-model="filters.group" class="form-select">
-					<option value="ip">Individual IP</option><option value="24">IPv4 /24</option><option value="16">IPv4 /16</option>
-					<option value="domain">Resolved domain</option>
+			<label class="col-sm-3">{{ t("Domain contains") }}<input v-model.trim="draft.domain" maxlength="253" type="search" class="form-control"></label>
+			<label class="col-sm-3">{{ t("IP or CIDR contains") }}<input v-model.trim="draft.ip" maxlength="43" type="search" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Coverage") }}
+				<select v-model="draft.coverage" class="form-select">
+					<option value="">{{ t("All destinations") }}</option><option value="none">{{ t("Not covered by any rule") }}</option><option value="any">{{ t("Covered by any rule") }}</option>
 				</select>
 			</label>
-			<label class="col-sm-6 col-lg">Sort by
-				<select v-model="filters.sort" class="form-select">
-					<option value="traffic">Traffic</option><option value="connections">Connections</option><option value="last_seen">Last seen</option>
+			<label class="col-sm-3">{{ t("Covered by rule") }}
+				<select v-model="draft.rule" class="form-select">
+					<option value="">{{ t("Any") }}</option>
+					<option v-for="item in split.rules" :key="item.id" :value="item.id">{{ item.note || item.destination || item.ports }} · {{ item.target }}</option>
 				</select>
 			</label>
-			<div class="col-12 d-flex flex-wrap align-items-center gap-3">
-				<label v-if="!sessionId">From <input v-model="filters.from" type="datetime-local" class="form-control form-control-sm"></label>
-				<label v-if="!sessionId">Until <input v-model="filters.until" type="datetime-local" class="form-control form-control-sm"></label>
-				<label><input v-model="filters.uncovered" type="checkbox" class="form-check-input me-2"> Only destinations outside enabled rules</label>
-				<button class="btn btn-outline-primary" type="submit" :disabled="busy">Apply filters</button>
+			<label class="col-sm-3">{{ t("Covered by tag") }}
+				<select v-model="draft.tag" class="form-select">
+					<option value="">{{ t("Any") }}</option><option v-for="item in split.tags" :key="item.id" :value="item.id">{{ item.name }}</option>
+				</select>
+			</label>
+			<label class="col-sm-3">{{ t("Minimum bytes") }}<input v-model.number="draft.minTraffic" type="number" min="0" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Minimum connections") }}<input v-model.number="draft.minConnections" type="number" min="0" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Minimum clients") }}<input v-model.number="draft.minClients" type="number" min="0" class="form-control"></label>
+			<label class="col-sm-3">{{ t("Sort by") }}
+				<select v-model="draft.sort" class="form-select">
+					<option value="traffic">{{ t("Traffic") }}</option><option value="connections">{{ t("Connections") }}</option>
+					<option value="last_seen">{{ t("Last seen") }}</option><option value="first_seen">{{ t("First seen") }}</option>
+					<option value="clients">{{ t("Clients") }}</option><option value="ip_count">{{ t("IPs") }}</option>
+				</select>
+			</label>
+			<label v-if="view === 'subnet'" class="col-sm-3">{{ t("IPv4 subnet") }}
+				<select v-model="draft.subnet" class="form-select" @change="applyFilters"><option value="24">/24</option><option value="16">/16</option></select>
+			</label>
+			<div class="col-auto d-flex flex-wrap gap-2 align-items-center">
+				<label><input v-model="draft.showIgnored" type="checkbox" class="form-check-input me-1">{{ t("Show ignored destinations") }}</label>
+				<button class="btn btn-outline-primary" type="submit">{{ t("Apply filters") }}</button>
+				<button class="btn btn-outline-secondary" type="button" @click="updateQuery(initial)">{{ t("Reset filters") }}</button>
 			</div>
 		</form>
 
-		<div class="d-flex flex-wrap gap-2 mb-2">
-			<button class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="load(page)">Refresh results</button>
-			<button class="btn btn-sm btn-outline-secondary" :disabled="busy || !total" @click="download('csv')">Export CSV</button>
-			<button class="btn btn-sm btn-outline-secondary" :disabled="busy || !total" @click="download('txt')">Export TXT</button>
-			<button v-if="!byDomain" class="btn btn-sm btn-primary ms-auto" :disabled="busy || !selectedDestinations.length" @click="chooseRule()">
-				Add to Split Tunnel ({{ selectedDestinations.length }})
-			</button>
-		</div>
-
-		<p v-if="byDomain" class="small text-body-secondary">
-			Domains can share IPs, so traffic can appear under more than one name. CDN addresses can change.
-			To add newly observed IPs later, use the same domain action and choose the existing rule and tag.
-		</p>
-		<form v-if="rule" class="card card-body mb-3" @submit.prevent="saveRule">
-			<h3 class="h6">{{ ruleDomain ? `Add recorded IPs for ${ruleDomain}` : 'Add selected destinations' }}</h3>
-			<p v-if="ruleDomain" class="small text-body-secondary">
-				This uses the latest retained DNS answers from all clients for this domain. Shared CDN IPs can affect other domains.
-			</p>
-			<label>Use rule settings
-				<select v-model="rule.existing" class="form-select" @change="tagSelection = rule.existing ? 'inherit' : ''">
-					<option value="">Create rules with new settings</option>
-					<option v-for="item in split.rules" :key="item.id" :value="item.id">
-						{{ item.destination }} · {{ item.ingress }} → {{ item.target }} · {{ item.scope }}
-					</option>
+		<div class="d-flex flex-wrap gap-2 mb-3">
+			<label class="d-flex gap-2 align-items-center">{{ t("Auto-refresh") }}
+				<select v-model.number="autoRefresh" class="form-select form-select-sm">
+					<option :value="0">{{ t("Off") }}</option><option :value="5">5s</option><option :value="10">10s</option><option :value="30">30s</option>
 				</select>
 			</label>
-			<div v-if="!rule.existing" class="row g-2 mt-1">
-				<label class="col-md-4">Client interface
-					<select v-model="rule.ingress" required class="form-select" @change="rule.peers = []; if (rule.target === rule.ingress) rule.target = ''">
-						<option value="">Choose an interface</option><option v-for="name in ingressOptions" :key="name">{{ name }}</option>
-					</select>
-				</label>
-				<label class="col-md-4">Target interface
-					<select v-model="rule.target" required class="form-select">
-						<option value="">Choose an interface</option>
-						<option v-for="name in targetOptions" :key="name" :value="name">{{ name }} ({{ split.interfaces[name].up ? 'up' : 'down' }})</option>
-					</select>
-				</label>
-				<label class="col-md-4">Scope
-					<select v-model="rule.scope" class="form-select" @change="rule.peers = []">
-						<option value="all">All clients</option><option value="selected">Selected clients</option>
-					</select>
-				</label>
-				<fieldset v-if="rule.scope === 'selected'" class="col-12">
-					<legend class="fs-6">Clients</legend>
-					<div class="border rounded overflow-auto p-2" style="max-height: 9rem">
-						<label v-for="peer in rulePeers" :key="peer.id" class="d-block">
-							<input v-model="rule.peers" class="form-check-input me-2" type="checkbox" :value="peer.id">{{ peer.name }}
-						</label>
-					</div>
-				</fieldset>
-				<label class="col-md-8">Note <input v-model="rule.note" class="form-control" maxlength="1024"></label>
-				<label class="col-md-4 align-self-end"><input v-model="rule.enabled" type="checkbox" class="form-check-input me-2"> Enabled</label>
-			</div>
-			<p v-else class="small text-body-secondary mt-2 mb-0">New destination rules inherit the selected rule’s settings.</p>
-			<div class="mt-2">
-				<SplitTunnelTagPicker v-model="tagSelection" v-model:draft="tagDraft" :tags="split.tags ?? []" :inherit="Boolean(rule.existing)" />
-			</div>
-			<div class="d-flex gap-2 mt-3">
-				<button class="btn btn-primary" type="submit" :disabled="busy || (!rule.existing && rule.scope === 'selected' && !rule.peers.length)">Save rules</button>
-				<button class="btn btn-outline-secondary" type="button" :disabled="busy" @click="rule = null">Cancel</button>
-			</div>
-		</form>
-
-		<div v-if="rows.length" class="table-responsive">
-			<table class="table align-middle">
-				<thead><tr>
-					<th v-if="!byDomain" scope="col"><input type="checkbox" class="form-check-input" aria-label="Select this page"
-						:checked="rows.every(row => selected.has(rowKey(row)))"
-						@change="rows.forEach(row => selectRow(row, $event.target.checked))"></th>
-					<th scope="col">{{ byDomain ? 'Domain' : 'Destination' }}</th>
-					<th scope="col">{{ byDomain ? 'IPs in results' : 'Domains' }}</th>
-					<th v-if="!byDomain" scope="col">Protocol / port</th><th scope="col">Connections</th>
-					<th scope="col">Traffic</th><th scope="col">Clients</th><th scope="col">First seen</th>
-					<th scope="col">Last seen</th><th scope="col">Observed path</th><th v-if="byDomain" scope="col">Actions</th>
-				</tr></thead>
-				<tbody><tr v-for="row in rows" :key="rowKey(row)">
-					<td v-if="!byDomain"><input type="checkbox" class="form-check-input" :aria-label="`Select ${row.destination}`"
-						:checked="selected.has(rowKey(row))" @change="selectRow(row, $event.target.checked)"></td>
-					<td class="font-monospace">{{ row.destination }}
-						<small v-if="row.country || row.asn" class="d-block text-body-secondary text-break">
-							{{ [row.country, row.asn].filter(Boolean).join(' · ') }}
-						</small>
-					</td>
-					<td v-if="byDomain" :title="row.addresses.slice(0, 30).join(', ')">{{ row.addresses.length }}</td>
-					<td v-else class="text-break">
-						<template v-if="row.domains.length">
-							{{ row.domains.slice(0, 3).join(', ') }}
-							<details v-if="row.domainCount > 3">
-								<summary>+{{ row.domainCount - 3 }} more</summary>
-								{{ row.domains.slice(3).join(', ') }}
-								<small v-if="row.domainCount > row.domains.length" class="d-block">Export CSV to see all names.</small>
-							</details>
-						</template>
-						<small v-else-if="row.ptr || row.hostname">{{ row.ptr || row.hostname }} (PTR)</small>
-						<span v-else>—</span>
-					</td>
-					<td v-if="!byDomain">{{ row.protocol.toUpperCase() }}{{ row.port ? ` / ${row.port}` : '' }}</td>
-					<td>{{ row.connections.toLocaleString() }}</td>
-					<td :title="`Up ${size(row.bytes_up)} · Down ${size(row.bytes_down)}`">{{ size(row.traffic) }}</td>
-					<td>{{ row.clients }}</td><td>{{ localTime(row.first_seen) }}</td><td>{{ localTime(row.last_seen) }}</td>
-					<td>{{ row.paths.join(', ') }}</td>
-					<td v-if="byDomain"><button type="button" class="btn btn-sm btn-outline-primary" :disabled="busy"
-						@click="chooseRule(row.domain)">Add all IPs to Split Tunnel</button></td>
-				</tr></tbody>
-			</table>
+			<button type="button" class="btn btn-sm btn-outline-secondary" :disabled="loading" @click="load()">{{ t("Refresh results") }}</button>
+			<button type="button" class="btn btn-sm btn-outline-secondary" :disabled="busy || !total" @click="download('csv')">{{ t("Export CSV") }}</button>
+			<button type="button" class="btn btn-sm btn-outline-secondary" :disabled="busy || !total" @click="download('txt')">{{ t("Export TXT") }}</button>
+			<button type="button" class="btn btn-sm btn-outline-primary" :disabled="busy || !total" @click="suggest">{{ t("Find suggestions") }}</button>
+			<details class="align-self-center">
+				<summary>{{ t("Keyboard shortcuts") }}</summary>
+				<div class="small"><kbd>/</kbd> {{ t("Focus search") }} · <kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>A</kbd> {{ t("Select this page") }} · <kbd>Esc</kbd> {{ t("Clear selection or close details") }}</div>
+			</details>
 		</div>
-		<p v-else class="text-body-secondary">{{ busy ? 'Loading…' : 'No destinations match the current filters.' }}</p>
-		<nav v-if="pages > 1" class="d-flex align-items-center gap-2" aria-label="Result pages">
-			<button class="btn btn-sm btn-outline-secondary" :disabled="busy || page === 1" @click="load(page - 1)">Previous</button>
+
+		<div class="d-flex flex-wrap gap-3 mb-3">
+			<details><summary>{{ t("Saved filters") }}</summary>
+				<form class="d-flex gap-2 mt-2" @submit.prevent="managePreset('savePreset', preset)">
+					<input v-model="preset" class="form-control form-control-sm" :aria-label="t('Preset name')" :placeholder="t('Preset name')" maxlength="120" required>
+					<button type="submit" class="btn btn-sm btn-outline-primary" :disabled="busy">{{ t("Save") }}</button>
+				</form>
+				<div v-for="item in prefs.presets" :key="item.name" class="d-flex gap-2 mt-2">
+					<button class="btn btn-sm btn-outline-primary" @click="updateQuery(item.filters, item.view)">{{ item.name }}</button>
+					<button class="btn btn-sm btn-outline-danger" @click="managePreset('deletePreset', item.name)">{{ t("Delete") }}</button>
+				</div>
+			</details>
+			<details><summary>{{ t("Ignore list") }} ({{ prefs.ignored.length }})</summary>
+				<div v-for="ip in prefs.ignored" :key="ip" class="d-flex gap-2 mt-2"><code>{{ ip }}</code>
+					<button class="btn btn-sm btn-outline-secondary" @click="unignore(ip)">{{ t("Restore") }}</button></div>
+			</details>
+			<details><summary>{{ t("Columns") }}</summary>
+				<div v-for="key in order" :key="key" class="d-flex align-items-center gap-2 mt-1">
+					<label class="me-auto"><input v-model="hidden" type="checkbox" class="form-check-input me-1" :value="key" :disabled="key === 'label'">
+						{{ t("Hide") }} {{ t(columns[key]) }}</label>
+					<input v-model.number="widths[key]" type="number" :aria-label="t('Column width') + ' ' + t(columns[key])"
+						:min="60" :max="800" placeholder="px" class="form-control form-control-sm" style="width: 5rem">
+					<button class="btn btn-sm btn-outline-secondary" :aria-label="t('Move up')" @click="moveColumn(key, -1)">↑</button>
+					<button class="btn btn-sm btn-outline-secondary" :aria-label="t('Move down')" @click="moveColumn(key, 1)">↓</button>
+				</div>
+			</details>
+		</div>
+
+		<section v-if="suggestions" class="card card-body mb-3">
+			<h3 class="h6">{{ t("Suggested matches") }}</h3>
+			<p v-if="!suggestions.length" class="text-body-secondary mb-0">{{ t("No subnet or port has enough distinct IPs") }}</p>
+			<div v-for="item in suggestions" :key="refKey(item.ref)" class="border-top py-2">
+				<div class="d-flex flex-wrap gap-2 align-items-center">
+					<code>{{ item.match.destination || item.match.protocol.toUpperCase() + '/' + item.match.ports }}</code>
+					<span>{{ item.ipCount }} {{ t("observed IPs") }} · {{ size(item.traffic) }}<template v-if="item.share !== null"> · {{ item.share }}% {{ t("of that subnet's observed traffic") }}</template></span>
+					<button class="btn btn-sm btn-outline-secondary" @click="toggleMembers(item.ref)">{{ t("Show matching rows") }}</button>
+					<button class="btn btn-sm btn-outline-primary" :disabled="!!item.rejected" @click="openRule('Create new rule', [item.ref], item.match)">{{ t("Preview rule") }}</button>
+				</div>
+				<p v-if="item.rejected" class="small text-warning-emphasis mb-0">{{ t("Rejected") }} · {{ item.rejected }}</p>
+				<div v-if="expanded.has(refKey(item.ref))" class="mt-2">
+					<ExplorerTable view="flat" :rows="expanded.get(refKey(item.ref)).rows" :columns="flatColumns" :widths="widths" :selection="selection" :expanded="expanded" :clients="clients"
+						@select="changeSelection" @all="changeSelection" @detail="detail" />
+					<button class="btn btn-sm btn-outline-secondary me-1" :disabled="expanded.get(refKey(item.ref)).page <= 1"
+						@click="loadMembers(item.ref, expanded.get(refKey(item.ref)).page - 1)">{{ t("Previous") }}</button>
+					<button class="btn btn-sm btn-outline-secondary" :disabled="expanded.get(refKey(item.ref)).page * pageSize >= expanded.get(refKey(item.ref)).total"
+						@click="loadMembers(item.ref, expanded.get(refKey(item.ref)).page + 1)">{{ t("Next") }}</button>
+				</div>
+			</div>
+		</section>
+
+		<div v-if="selection.size" class="position-sticky top-0 z-2 bg-body border rounded p-2 mb-2 d-flex flex-wrap gap-2 align-items-center">
+			<span>{{ selection.size }} {{ t("selected rows or groups") }}</span>
+			<button type="button" class="btn btn-sm btn-outline-primary" @click="openRule('Add to rule')">{{ t("Add to rule") }}</button>
+			<button type="button" class="btn btn-sm btn-primary" @click="openRule('Create new rule')">{{ t("Create new rule") }}</button>
+			<button type="button" class="btn btn-sm btn-outline-primary" @click="openRule('Add to tag')">{{ t("Add to tag") }}</button>
+			<button type="button" class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="ignore()">{{ t("Ignore") }}</button>
+			<button type="button" class="btn btn-sm btn-outline-secondary" @click="selection.clear()">{{ t("Clear selection") }}</button>
+		</div>
+
+		<div v-if="rule" ref="ruleArea">
+		<RuleDialog :mode="rule.mode" :split="split" :session="gamingSession" :count="rule.refs.length" :suggestion="rule.match"
+			:initial="{ingress: applied.client?.[0], peer: applied.client?.[1]}" :busy="busy" :preview="preview" :error="ruleError"
+			@preview="ruleAction('preview', $event)" @apply="ruleAction('apply', $event)" @invalidate="preview = null" @close="rule = null" />
+		</div>
+
+		<ExplorerTable v-if="rows.length" :view="view" :rows="rows" :columns="shown" :widths="widths" :selection="selection"
+			:expanded="expanded" :clients="clients" :rules="split.rules"
+			@select="changeSelection" @all="changeSelection" @detail="detail" @expand="toggleMembers" @drill="drill">
+			<template #members="{group, state}">
+				<div class="d-flex gap-2 align-items-center mb-2">
+					<button class="btn btn-sm btn-outline-primary" @click="changeSelection(group, !selection.has(refKey(group)))">
+						{{ t(selection.has(refKey(group)) ? "Clear group selection" : "Select all in this group") }}
+					</button>
+					<span v-if="state.loading" class="small">{{ t("Loading…") }}</span>
+					<span v-if="state.error" class="small text-danger">{{ state.error }}</span>
+				</div>
+				<ExplorerTable view="flat" :rows="state.rows" :columns="flatColumns" :widths="widths" :selection="selection" :expanded="expanded" :clients="clients"
+					:rules="split.rules" :inherited="selection.has(refKey(group))"
+					@select="changeSelection" @all="changeSelection" @detail="detail" />
+				<button class="btn btn-sm btn-outline-secondary me-1" :disabled="state.page <= 1 || state.loading"
+					@click="loadMembers(group, state.page - 1)">{{ t("Previous") }}</button>
+				<button class="btn btn-sm btn-outline-secondary" :disabled="state.page * pageSize >= state.total || state.loading"
+					@click="loadMembers(group, state.page + 1)">{{ t("Next") }}</button>
+			</template>
+		</ExplorerTable>
+		<p v-else class="text-body-secondary">{{ loading ? t("Loading…") : t("No destinations match the current filters") }}</p>
+		<footer class="d-flex flex-wrap align-items-center gap-2 py-2" aria-live="polite">
+			<span>{{ total.toLocaleString() }} {{ t("results") }}<template v-if="duration !== null"> · {{ duration }} ms</template></span>
+			<button class="btn btn-sm btn-outline-secondary" :disabled="page <= 1 || loading" @click="load(page - 1)">{{ t("Previous") }}</button>
 			<span>{{ page }} / {{ pages }}</span>
-			<button class="btn btn-sm btn-outline-secondary" :disabled="busy || page >= pages" @click="load(page + 1)">Next</button>
-		</nav>
+			<button class="btn btn-sm btn-outline-secondary" :disabled="page >= pages || loading" @click="load(page + 1)">{{ t("Next") }}</button>
+		</footer>
+
+		<div v-if="drawer" class="position-fixed top-0 start-0 w-100 h-100 z-3" aria-hidden="true" @click="drawer = null"></div>
+		<aside v-if="drawer" class="explorer-drawer bg-body shadow border p-3 overflow-auto" role="dialog" :aria-label="t('Destination details')">
+			<div class="d-flex justify-content-between align-items-center mb-2">
+				<h3 class="h5 mb-0">{{ t("Destination details") }}</h3>
+				<button ref="drawerClose" type="button" class="btn-close" :aria-label="t('Close')" @click="drawer = null"></button>
+			</div>
+			<p v-if="drawer.loading">{{ t("Loading…") }}</p>
+			<p v-if="drawer.error" class="text-danger">{{ drawer.error }}</p>
+			<template v-if="drawer.data">
+				<h4 class="h6"><code>{{ drawer.data.ip }}</code></h4>
+				<div class="d-flex flex-wrap gap-1 mb-3">
+					<button class="btn btn-sm btn-outline-primary" @click="openRule('Add to rule', [drawer.ref]); drawer = null">{{ t("Add to rule") }}</button>
+					<button class="btn btn-sm btn-outline-primary" @click="openRule('Add to tag', [drawer.ref]); drawer = null">{{ t("Add to tag") }}</button>
+					<button class="btn btn-sm btn-outline-secondary" @click="ignore([drawer.ref])">{{ t("Ignore") }}</button>
+					<button class="btn btn-sm btn-outline-secondary" @click="copy(drawer.data.ip)">{{ t("Copy IP") }}</button>
+					<button class="btn btn-sm btn-outline-secondary" @click="copy(drawer.data.ip + (drawer.data.ip.includes(':') ? '/128' : '/32'))">{{ t("Copy as CIDR") }}</button>
+				</div>
+				<dl>
+					<dt>{{ t("First seen") }} / {{ t("Last seen") }}</dt><dd>{{ localTime(drawer.data.first_seen) }} / {{ localTime(drawer.data.last_seen) }}</dd>
+					<dt>{{ t("Last observed path") }}</dt><dd>{{ drawer.data.latestPath || '—' }}</dd>
+					<dt v-if="drawer.data.paths.length > 1">{{ t("Observed path") }}</dt><dd v-if="drawer.data.paths.length > 1">{{ drawer.data.paths.join(', ') }}</dd>
+					<dt>{{ t("Domains") }}</dt><dd class="text-break">{{ drawer.data.domains.join(', ') || '—' }}</dd>
+					<dt>{{ t("Clients") }}</dt><dd>{{ drawer.data.clients.map(peer => peer.name + ' (' + peer.ingress + ')').join(', ') || '—' }}</dd>
+					<dt>{{ t("Coverage") }}</dt>
+					<dd><RouterLink v-for="item in drawer.data.rules" :key="item.rule_id" :to="{name: 'Split Tunnel Rules', query: {rule: item.rule_id}}"
+						class="badge text-bg-primary me-1">{{ item.note || t("Covered") }}</RouterLink><span v-if="!drawer.data.rules.length">—</span></dd>
+				</dl>
+				<h4 class="h6">{{ t("Traffic over time") }}</h4>
+				<div v-if="drawer.data.series.length" role="img" :aria-label="t('Traffic per minute')" class="d-flex align-items-end gap-1 border-bottom mb-3" style="height: 5rem">
+					<div v-for="point in drawer.data.series" :key="point.bucket" class="bg-primary flex-fill"
+						:title="localTime(point.bucket) + ' · ' + size(point.traffic)" :style="{height: Math.max(3, point.traffic / chartMax * 100) + '%'}"></div>
+				</div>
+				<p v-else class="text-body-secondary">{{ t("No retained minute samples") }}</p>
+				<h4 class="h6">{{ t("Ports and protocols") }}</h4>
+				<ul class="list-unstyled">
+					<li v-for="item in drawer.data.breakdown" :key="item.protocol + item.port"><code>{{ item.protocol.toUpperCase() }}/{{ item.port }}</code> · {{ item.connections }} {{ t("Connections") }} · {{ size(item.traffic) }}</li>
+				</ul>
+			</template>
+		</aside>
 	</section>
 </template>
+
+<style scoped>
+.explorer-drawer {
+	position: fixed;
+	inset-block: 0;
+	inset-inline-end: 0;
+	z-index: 1045;
+	width: min(100%, 30rem);
+}
+</style>

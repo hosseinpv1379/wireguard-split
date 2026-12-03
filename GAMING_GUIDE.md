@@ -15,7 +15,7 @@ One session can be active at a time. It stops automatically after one hour. Comp
 
 ## Edit the catalog
 
-Edit `src/data/gaming-guide.json` and refresh the page. A game has an `id`, a display `name`, a `confidence` value, optional `source`, bilingual `notes` and a list of `protocols`. For each protocol, use `tcp` or `udp`, and write ports as strings such as `"3074"` or `"27031-27036"`. An empty port list indicates that the catalog has no confirmed range for that protocol. Use `verified` only with applicable publisher documentation. Include platform and launcher differences in the notes. **Create split rule from this** is reserved for the port-based rules in Task 4.
+Edit `src/data/gaming-guide.json` and refresh the page. A game has an `id`, a display `name`, a `confidence` value, optional `source`, bilingual `notes` and a list of `protocols`. For each protocol, use `tcp` or `udp`, and write ports as strings such as `"3074"` or `"27031-27036"`. An empty port list indicates that the catalog has no confirmed range for that protocol. Use `verified` only with applicable publisher documentation. Include platform and launcher differences in the notes. **Create split rule from this** opens a port-only rule draft for one documented protocol. Review the match and select the intended clients before saving.
 
 ## Verify the API
 

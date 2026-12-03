@@ -19,7 +19,10 @@ from shutil import which
 import sqlalchemy as db
 
 from .DatabaseConnection import ConnectionString
-from .SplitTunnelRouting import MASK, SLOTS, TABLE_BASE, RoutingError, SplitTunnelRouting, collapse, ip_json, mark, run
+from .SplitTunnelPorts import (IP_MATCH, MATCH_FIELDS, conflicts, merge_ranges, parse_ports, port_priority,
+                               port_protocols, port_table, port_text, reservation_table, validate_match)
+from .SplitTunnelRouting import (MARK_PREFIX, MASK, SLOTS, TABLE_BASE, RoutingError, SplitTunnelRouting,
+                                 collapse, ip_json, mark, run)
 
 
 MAX_IMPORT = 10000
@@ -109,6 +112,12 @@ class SplitTunnelRules:
             db.Column("note", db.Text, nullable=False),
             db.Column("enabled", db.Boolean, nullable=False),
         )
+        self.port_matches = port_table(metadata, self.rules)
+        self.port_reservations = reservation_table(metadata, self.targets)
+        try:
+            self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        except OSError:
+            self.boot_id = ""
         self.tags = db.Table(
             "SplitTunnelTags", metadata,
             db.Column("id", db.String(36), primary_key=True),
@@ -136,11 +145,24 @@ class SplitTunnelRules:
             fcntl.flock(handle, fcntl.LOCK_EX)
             yield
 
-    def rows(self, connection):
-        query = db.select(self.rules, self.tag_members.c.tag_id).outerjoin_from(
+    def rule_query(self):
+        match = self.port_matches
+        return db.select(self.rules, self.tag_members.c.tag_id,
+                         *(match.c[key] for key in IP_MATCH)).outerjoin_from(
             self.rules, self.tag_members, self.rules.c.id == self.tag_members.c.rule_id
-        ).order_by(self.rules.c.ingress, self.rules.c.target, self.rules.c.id)
-        return [dict(row) for row in connection.execute(query).mappings()]
+        ).outerjoin_from(self.rules, match, self.rules.c.id == match.c.rule_id)
+
+    @staticmethod
+    def rule_values(row):
+        return {key: IP_MATCH[key] if key in IP_MATCH and value is None else value for key, value in row.items()}
+
+    def rows(self, connection):
+        query = self.rule_query().order_by(self.rules.c.ingress, self.rules.c.target, self.rules.c.id)
+        return [self.rule_values(row) for row in connection.execute(query).mappings()]
+
+    def get_rule(self, connection, rule_id):
+        row = connection.execute(self.rule_query().where(self.rules.c.id == rule_id)).mappings().one_or_none()
+        return self.rule_values(row) if row is not None else None
 
     @staticmethod
     def tag_values(data):
@@ -309,50 +331,109 @@ class SplitTunnelRules:
         return (info and info["up"] and version in info["families"]
                 and info["mtu"] >= (68 if version == 4 else 1280) and info["reachable"][version])
 
+    def protected_ports(self):
+        ports = {22}
+        try:
+            panel = self.config.GetConfig("Server", "app_port")[1]
+        except KeyError:
+            panel = None
+        values = [panel or 10086]
+        values.extend(getattr(config, "ListenPort", "") for config in self.configurations.copy().values())
+        for protocol in ("wg", "awg"):
+            if which(protocol):
+                values.extend(line.split()[-1] for line in run(protocol, "show", "all", "listen-port").splitlines()
+                              if line.split())
+        if which("ss"):
+            for line in run("ss", "-H", "-ltnp").splitlines():
+                if any(f'"{name}"' in line for name in ("sshd", "dropbear")):
+                    values.append(line.split()[3].rsplit(":", 1)[-1])
+        for value in values:
+            if str(value).isascii() and str(value).isdecimal() and 1 <= int(value) <= 65535:
+                ports.add(int(value))
+        extra = os.getenv("WGD_SPLIT_PROTECTED_PORTS", "").strip()
+        if extra:
+            for lo, hi in parse_ports(extra):
+                ports.update(range(lo, hi + 1))
+        return ports
+
     def desired(self, rows, slots, network):
         interfaces, allowed, protected = network
         groups = defaultdict(list)
         clients = defaultdict(dict)
         for (ingress, peer), networks in allowed.items():
             clients[ingress][peer] = networks
+        port_rows = [row for row in rows if row["enabled"] and row.get("type", "ip") != "ip"]
+        hard_ports = self.protected_ports() if port_rows else set()
         for row in rows:
-            if row["enabled"]:
-                net = destination(row["destination"])
-                key = (row["ingress"], row["target"], net.version, row["scope"], tuple(row["peers"]))
+            if not row["enabled"]:
+                continue
+            kind = row.get("type", "ip")
+            net = destination(row["destination"]) if kind != "port" else None
+            peers = tuple(row["peers"])
+            if kind != "ip":
+                try:
+                    match = validate_match({key: row[key] for key in MATCH_FIELDS}, hard_ports)
+                except RuleError:
+                    # A newly protected port disables the saved match until it is edited.
+                    continue
+                ranges = parse_ports(match["ports"])
+                priority = port_priority(kind, net, peers, ranges, match["protocol"])
+            else:
+                ranges = ()
+                priority = (1, 0, 0, 0, 0)
+            for family in ((net.version,) if net else (4, 6)):
+                key = (priority, row["ingress"], row["target"], family, row["scope"], peers,
+                       kind, row.get("protocol", ""), ranges)
                 groups[key].append(net)
-        if not groups:
+        if not groups and not port_rows:
             return set(), {}, {}
 
         active, sets, chains = set(), {}, {}
         prerouting = ["ct direction reply return", "ct status dnat return",
                       "tcp dport 22 return", f"meta mark & {MASK:#x} != 0 return"]
-        forwarding, nat = [], []
+        forwarding, nat, classifiers = [], [], []
+        port_predicates = defaultdict(list)
+        keep_bits = (~MASK & 0xffffffff)
+        hard_guard = "meta l4proto { tcp, udp } th dport @hard_ports return"
+        if port_rows:
+            ranges = merge_ranges((number, number) for number in hard_ports)
+            sets["hard_ports"] = ("port", True, tuple(port_text(ranges).split(",")))
         for version in (4, 6):
             protocol = "ip" if version == 4 else "ip6"
             values = tuple(map(str, protected[version]))
             sets[f"protected_{version}"] = (version, True, values)
             prerouting.append(f"{protocol} daddr @protected_{version} return")
-        for (ingress, target, version, scope, peers), networks in sorted(groups.items()):
+
+        for (priority, ingress, target, version, scope, peers, kind, transport, ranges), networks in sorted(groups.items()):
             if not interfaces.get(ingress, {}).get("up"):
                 continue
-            sources = set()
             members = clients[ingress].values() if scope == "all" else (
                 clients[ingress].get(peer, []) for peer in peers
             )
-            for addresses in members:
-                sources.update(net.network_address for net in addresses
-                               if net.version == version and net.prefixlen == net.max_prefixlen)
+            sources = {net.network_address for addresses in members for net in addresses
+                       if net.version == version and net.prefixlen == net.max_prefixlen}
             if not sources:
                 continue
             protocol = "ip" if version == 4 else "ip6"
-            key = json.dumps([ingress, target, version, scope, peers], separators=(",", ":"))
+            key = json.dumps([ingress, target, version, scope, peers, kind, transport, ranges, priority[1]],
+                             separators=(",", ":"))
             token = hashlib.sha256(key.encode()).hexdigest()[:24]
             sets[f"s_{token}"] = (version, False, tuple(map(str, sorted(sources))))
-            sets[f"d_{token}"] = (version, True, collapse(networks))
+            predicate = f'iifname "{ingress}" {protocol} saddr @s_{token}'
+            if kind != "port":
+                sets[f"d_{token}"] = (version, True, collapse(networks))
+                predicate += f" {protocol} daddr @d_{token}"
             slot = slots[target]
             chain = f"egress_{slot}_{version}"
-            prerouting.append(f'iifname "{ingress}" {protocol} saddr @s_{token} '
-                              f'{protocol} daddr @d_{token} counter goto {chain}')
+            pinned = kind != "ip"
+            if pinned:
+                sets[f"p_{token}"] = ("port", True, tuple(port_text(ranges).split(",")))
+                transports = "{" + ", ".join(port_protocols(transport)) + "}"
+                predicate += f" meta l4proto {transports} th dport @p_{token}"
+                port_predicates[target, version].append(predicate)
+                predicate += f" ct state new ct status & confirmed == 0 ct mark & {MASK:#x} == 0"
+            classifiers.append(f"{predicate} counter goto {chain + '_port' if pinned else chain}")
+
             if chain in chains:
                 continue
             chains[chain] = ("", [])
@@ -365,15 +446,52 @@ class SplitTunnelRules:
             bits = mark(slot)
             chains[chain][1].append(f"{protocol} daddr @{allowed_set} meta mark set meta mark | {bits:#x}")
             marked = f"meta nfproto ipv{version} meta mark & {MASK:#x} == {bits:#x}"
-            # A missing target route falls through in the kernel. Clear our bits
-            # before the host's forwarding and NAT rules see the fallback packet.
-            forwarding.append(f'{marked} oifname != "{target}" meta mark set meta mark & {(~MASK & 0xffffffff):#x}')
             match = f'{marked} oifname "{target}"'
+            forwarding.append(f'{marked} oifname != "{target}" meta mark set meta mark & {keep_bits:#x}')
             mss = info["mtu"] - (40 if version == 4 else 60)
             forwarding.append(f"{match} tcp flags & syn == syn tcp option maxseg size > {mss} "
                               f"tcp option maxseg size set {mss}")
             nat.append(f"{match} counter masquerade")
 
+        if port_rows:
+            tuple_matches = {}
+            for version, protocol in ((4, "ip"), (6, "ip6")):
+                name = f"fallback_{version}"
+                sets[name] = (f"fallback{version}", False, ())
+                key = f"meta iif . {protocol} saddr . {protocol} daddr . meta l4proto . th sport . th dport"
+                transport = f"meta nfproto ipv{version} meta l4proto {{ tcp, udp }}"
+                refresh = f"update @{name} {{ {key} timeout 180s }}"
+                # The tuple survives a kernel NAT binding deletion and still uses normal routing.
+                tuple_matches[version] = (transport, refresh)
+                match = f"{transport} {key} @{name}"
+                prerouting.append(f"{match} ct mark & {MASK:#x} == 0 ct mark set ct mark | {MARK_PREFIX:#x}")
+                prerouting.append(f"{match} {refresh} return")
+            prerouting.append(f"ct mark & {MASK:#x} == {MARK_PREFIX:#x} return")
+            for target, slot in sorted(slots.items(), key=lambda item: item[1]):
+                bits = mark(slot)
+                for version in (4, 6):
+                    protocol = "ip" if version == 4 else "ip6"
+                    chain = f"egress_{slot}_{version}_port"
+                    fallback = f"ct mark set ct mark & {keep_bits:#x} | {MARK_PREFIX:#x}"
+                    rules = [hard_guard]
+                    transport, refresh = tuple_matches[version]
+                    if (target, version) in port_predicates and (target, version) in active:
+                        for predicate in port_predicates[target, version]:
+                            rules.append(f"{predicate} {protocol} daddr @allowed_{slot}_{version}"
+                                         f" ct mark set ct mark & {keep_bits:#x} | {bits:#x}"
+                                         f" meta mark set meta mark | {bits:#x} return")
+                        # Restore replies after routing to avoid steering them out the tunnel again.
+                        forwarding.insert(0, f'ct direction reply iifname "{target}" meta nfproto ipv{version}'
+                                          f" ct mark & {MASK:#x} == {bits:#x} meta mark & {MASK:#x} == 0"
+                                          f" meta mark set meta mark | {bits:#x} return")
+                        # If policy routing fell through before reconciliation, pin the flow to main.
+                        forwarding.insert(0, f'ct direction original {transport} oifname != "{target}"'
+                                          f" meta mark & {MASK:#x} == {bits:#x} ct mark & {MASK:#x} == {bits:#x}"
+                                          f" {refresh} {fallback}")
+                    rules.extend([f"{transport} {refresh}", fallback])
+                    chains[chain] = ("", rules)
+                    prerouting.append(f"meta nfproto ipv{version} ct mark & {MASK:#x} == {bits:#x} goto {chain}")
+        prerouting.extend(classifiers)
         chains.update({
             "prerouting": ("{ type filter hook prerouting priority -90; policy accept; }", prerouting),
             "forward": ("{ type filter hook forward priority -150; policy accept; }", forwarding),
@@ -385,14 +503,24 @@ class SplitTunnelRules:
         slots = {name: slot for slot, name in connection.execute(self.targets.select())}
         if not slots:
             return
-        rows = connection.execute(self.rules.select()).mappings().all()
+        rows = self.rows(connection)
+        reservations = self.port_reservations
+        reserved = dict(connection.execute(db.select(reservations.c.target, reservations.c.boot_id)).all())
+        port_targets = {row["target"] for row in rows if row["type"] != "ip"}
+        refresh = {name for name in port_targets & reserved.keys() if reserved[name] != self.boot_id}
+        if self.boot_id and refresh:
+            connection.execute(reservations.update().where(reservations.c.target.in_(refresh)).values(boot_id=self.boot_id))
         if any(row["enabled"] for row in rows):
             network = self.network_state(slots) if network is None else network
             active, sets, chains = self.desired(rows, slots, network)
         else:
             active, sets, chains = set(), {}, {}
         self.routing.apply(slots, active, sets, chains)
-        inactive = slots.keys() - {row["target"] for row in rows}
+        stale = {name for name, boot in reserved.items() if self.boot_id and boot not in ("", self.boot_id)
+                 and name not in port_targets}
+        if stale:
+            connection.execute(reservations.delete().where(reservations.c.target.in_(stale)))
+        inactive = slots.keys() - {row["target"] for row in rows} - (reserved.keys() - stale)
         if inactive:
             connection.execute(self.targets.delete().where(self.targets.c.name.in_(inactive)))
 
@@ -428,29 +556,42 @@ class SplitTunnelRules:
                     if net.prefixlen == net.max_prefixlen:
                         source_families[ingress, peer].add(net.version)
                         source_families[ingress, None].add(net.version)
+            hard_ports = self.protected_ports() if any(row["type"] != "ip" for row in rows) else set()
+            overlaps = conflicts(rows)
             for row in rows:
                 target = interfaces.get(row["target"])
-                net = destination(row["destination"])
+                net = destination(row["destination"]) if row["type"] != "port" else None
+                families = (net.version,) if net else (4, 6)
                 row["targetUp"] = bool(target and target["up"])
-                routes = self.available_target(target, net.version)
-                matched = overlapping(net, routes) if routes else None
+                routes = {family: self.available_target(target, family) for family in families}
+                matched = overlapping(net, routes[net.version]) if net and routes[net.version] else None
+                row["conflicts"] = overlaps.get(row["id"], [])
+                row["mark"] = f"{mark(slots[row['target']]):#x}"
+                row["table"] = TABLE_BASE + slots[row["target"]]
+                if row["type"] != "ip":
+                    try:
+                        validate_match({key: row[key] for key in MATCH_FIELDS}, hard_ports)
+                    except RuleError as error:
+                        row["warning"] = str(error)
+                if "warning" in row:
+                    continue
                 if not row["targetUp"]:
                     row["warning"] = "Target is down or missing. Traffic uses normal routing."
-                elif not matched:
-                    row["warning"] = "Target has no usable route for this destination. Traffic uses normal routing."
-                elif overlapping(net, protected[net.version]):
+                elif not (matched if net else any(routes.values())):
+                    row["warning"] = "Target has no usable route for this match. Traffic uses normal routing."
+                elif net and overlapping(net, protected[net.version]):
                     row["warning"] = "Protected addresses in this rule use normal routing."
-                elif not net.subnet_of(matched):
+                elif net and not net.subnet_of(matched):
                     row["warning"] = "Part of this destination has no usable tunnel route and uses normal routing."
                 elif not interfaces.get(row["ingress"], {}).get("up"):
                     row["warning"] = "Client interface is down or missing."
-                elif not any(net.version in source_families.get((row["ingress"], peer), ())
+                elif not any(family in source_families.get((row["ingress"], peer), ())
+                             for family in families
                              for peer in ([None] if row["scope"] == "all" else row["peers"])):
                     row["warning"] = "No matching client tunnel addresses are active."
-                row["mark"] = f"{mark(slots[row['target']]):#x}"
-                row["table"] = TABLE_BASE + slots[row["target"]]
 
-            options = {name: {key: info[key] for key in ("up", "managed", "peers")}
+            options = {name: {**{key: info[key] for key in ("up", "managed", "peers")},
+                              "mtu": info.get("mtu", 0)}
                        for name, info in sorted(interfaces.items())}
             return {"rules": rows, "tags": self.get_tags(connection, rows, interfaces),
                     "interfaces": options, "error": self.error}
@@ -459,9 +600,9 @@ class SplitTunnelRules:
         if not isinstance(data, dict):
             raise RuleError("Request body must be a JSON object.")
         extra_fields = {"save": {"id", "destination", "tag_id", "new_tag"},
-                        "import": {"destinations", "tag_id", "new_tag"},
+                        "import": {"destinations", "matches", "tag_id", "new_tag"},
                         "delete": {"id"}, "toggle": {"id", "enabled"}}
-        fields = extra_fields[action] | (RULE_FIELDS if action in ("save", "import") else set())
+        fields = extra_fields[action] | ((RULE_FIELDS | MATCH_FIELDS) if action in ("save", "import") else set())
         if data.keys() - fields:
             raise RuleError("Request contains unknown fields.")
         with self.lock():
@@ -472,7 +613,7 @@ class SplitTunnelRules:
                 # Persist the slot before touching the kernel so a restart can clean up
                 # a partially applied change even if the rules transaction rolls back.
                 with self.engine.begin() as connection:
-                    self.reserve_slot(connection, values["target"])
+                    self.reserve_slot(connection, values["target"], any(match["type"] != "ip" for match in networks))
             with self.routing_transaction(network) as connection:
                 self.update_rows(connection, action, data, values, networks)
 
@@ -512,12 +653,11 @@ class SplitTunnelRules:
 
     def prepare_change(self, connection, action, data):
         rule_id = data.get("id")
-        predicate = self.rules.c.id == rule_id
         existing = None
         if rule_id is not None or action in ("delete", "toggle"):
             if not isinstance(rule_id, str) or not re.fullmatch(r"[0-9a-f-]{36}", rule_id):
                 raise RuleError("Invalid rule ID.")
-            existing = connection.execute(self.rules.select().where(predicate)).mappings().one_or_none()
+            existing = self.get_rule(connection, rule_id)
             if existing is None:
                 raise RuleError("Rule does not exist.")
         if action == "delete":
@@ -528,6 +668,12 @@ class SplitTunnelRules:
             if not data["enabled"]:
                 return None, None, None
             data = {**existing, "enabled": True}
+        elif existing and existing["type"] != "ip" and "type" not in data:
+            # An older API client editing metadata should not widen a port match.
+            stored = {key: existing[key] for key in MATCH_FIELDS}
+            if "ports" in data or "protocol" in data:
+                stored["confirm_ports"] = False
+            data = {**stored, **data}
 
         self.validate_tag_selection(connection, data)
         targets = set(connection.execute(db.select(self.targets.c.name)).scalars())
@@ -536,31 +682,64 @@ class SplitTunnelRules:
         network = self.network_state(targets)
         interfaces, _, protected = network
         values = self.validate(data, interfaces)
-        if action == "import":
+        if action == "import" and "matches" in data:
+            items = data["matches"]
+            if "destinations" in data or MATCH_FIELDS & data.keys():
+                raise RuleError("Provide either individual matches or shared import settings.")
+            if not isinstance(items, list) or not 1 <= len(items) <= MAX_IMPORT:
+                raise RuleError(f"Import between 1 and {MAX_IMPORT} matches.")
+            if any(not isinstance(item, dict) or item.keys() - (MATCH_FIELDS | {"destination"})
+                   for item in items):
+                raise RuleError("Provide valid destination and port matches.")
+        elif action == "import":
             text = data.get("destinations")
             if not isinstance(text, str) or len(text) > MAX_IMPORT * 48:
                 raise RuleError(f"Import at most {MAX_IMPORT} IP addresses or CIDRs at a time.")
             lines = [line.strip() for line in text.splitlines() if line.strip()]
-            if not 0 < len(lines) <= MAX_IMPORT:
+            if not 0 < len(lines) <= MAX_IMPORT or data.get("type") == "port":
                 raise RuleError(f"Import between 1 and {MAX_IMPORT} IP addresses or CIDRs.")
+            items = [{**{key: data[key] for key in MATCH_FIELDS if key in data}, "destination": line}
+                     for line in lines]
         else:
-            lines = [data.get("destination")]
-        return network, values, [self.validate_destination(line, protected) for line in lines]
+            items = [data]
+        hard = self.protected_ports() if any(item.get("type", "ip") != "ip" for item in items) else ()
+        matches = []
+        for item in items:
+            match = validate_match(item, hard)
+            address = item.get("destination")
+            if match["type"] == "port":
+                if address not in (None, ""):
+                    raise RuleError("A port-only rule cannot contain a destination.")
+                address = ""
+            else:
+                address = self.validate_destination(address, protected)
+            matches.append({"destination": address, **match})
+        return network, values, matches
 
-    def reserve_slot(self, connection, target):
+    def reserve_slot(self, connection, target, reserve_mark=False):
         slots = {name: slot for slot, name in connection.execute(self.targets.select())}
         if target not in slots:
             slot = next((index for index in range(SLOTS) if index not in slots.values()), None)
             if slot is None:
                 raise RuleError("All split-tunnel routing tables are in use.")
             connection.execute(self.targets.insert().values(slot=slot, name=target))
+        if reserve_mark:
+            table = self.port_reservations
+            predicate = table.c.target == target
+            previous = connection.scalar(db.select(table.c.boot_id).where(predicate))
+            if previous is None:
+                connection.execute(table.insert().values(target=target, boot_id=self.boot_id))
+            elif previous != self.boot_id:
+                connection.execute(table.update().where(predicate).values(boot_id=self.boot_id))
 
-    def update_rows(self, connection, action, data, values, networks):
+    def update_rows(self, connection, action, data, values, matches):
         rule_id = data.get("id")
         predicate = self.rules.c.id == rule_id
         membership = self.tag_members.c.rule_id == rule_id
+        ports = self.port_matches
         if action == "delete":
             connection.execute(self.tag_members.delete().where(membership))
+            connection.execute(ports.delete().where(ports.c.rule_id == rule_id))
             connection.execute(self.rules.delete().where(predicate))
             return
         if action == "toggle" and not data["enabled"]:
@@ -570,19 +749,36 @@ class SplitTunnelRules:
         if "new_tag" in data:
             tag_id = self.save_tag(connection, self.tag_values(data["new_tag"]), reuse=True)
         if rule_id is not None:
-            connection.execute(self.rules.update().where(predicate).values(destination=networks[0], **values))
+            match = matches[0]
+            connection.execute(self.rules.update().where(predicate).values(destination=match["destination"], **values))
+            connection.execute(ports.delete().where(ports.c.rule_id == rule_id))
+            if match["type"] != "ip":
+                connection.execute(ports.insert().values(rule_id=rule_id, **{key: match[key] for key in MATCH_FIELDS}))
             if "tag_id" in data or "new_tag" in data:
                 connection.execute(self.tag_members.delete().where(membership))
                 if tag_id is not None:
                     connection.execute(self.tag_members.insert().values(rule_id=rule_id, tag_id=tag_id))
             return
 
-        existing_destinations = {row["destination"] for row in self.rows(connection)
-                                 if row["tag_id"] == tag_id and all(row[key] == value for key, value in values.items())}
-        new = [{"id": str(uuid.uuid4()), "destination": net, **values}
-               for net in dict.fromkeys(networks) if net not in existing_destinations]
+        def identity(match):
+            return tuple(match[key] for key in ("destination", "type", "protocol", "ports"))
+
+        existing = {identity(row) for row in self.rows(connection)
+                    if row["tag_id"] == tag_id and all(row[key] == value for key, value in values.items())}
+        new, port_rows = [], []
+        for match in matches:
+            key = identity(match)
+            if key in existing:
+                continue
+            existing.add(key)
+            rule_id = str(uuid.uuid4())
+            new.append({"id": rule_id, "destination": match["destination"], **values})
+            if match["type"] != "ip":
+                port_rows.append({"rule_id": rule_id, **{key: match[key] for key in MATCH_FIELDS}})
         if new:
             connection.execute(self.rules.insert(), new)
+            if port_rows:
+                connection.execute(ports.insert(), port_rows)
             if tag_id is not None:
                 connection.execute(self.tag_members.insert(), [
                     {"rule_id": row["id"], "tag_id": tag_id} for row in new
@@ -618,7 +814,8 @@ class SplitTunnelRules:
                     if data["tag_id"] is not None:
                         self.tag(connection, data["tag_id"])
                 elif operation in ("enable", "target", "scope"):
-                    rows = connection.execute(self.rules.select().where(self.rules.c.id.in_(members))).mappings().all()
+                    rows = [self.rule_values(row) for row in connection.execute(
+                        self.rule_query().where(self.rules.c.id.in_(members))).mappings()]
 
             if operation == "move":
                 with self.engine.begin() as connection:
@@ -639,7 +836,7 @@ class SplitTunnelRules:
                 return
             if operation == "target":
                 with self.engine.begin() as connection:
-                    self.reserve_slot(connection, data["target"])
+                    self.reserve_slot(connection, data["target"], any(row["type"] != "ip" for row in rows))
             with self.routing_transaction(network) as connection:
                 connection.execute(self.rules.update().where(self.rules.c.id == db.bindparam("rule_id")),
                                    changes)
@@ -649,7 +846,9 @@ class SplitTunnelRules:
         ids = connection.scalars(db.select(self.tag_members.c.rule_id).where(group)).all() if delete_rules else []
         connection.execute(self.tag_members.delete().where(group))
         for offset in range(0, len(ids), 400):
-            connection.execute(self.rules.delete().where(self.rules.c.id.in_(ids[offset:offset + 400])))
+            batch = ids[offset:offset + 400]
+            connection.execute(self.port_matches.delete().where(self.port_matches.c.rule_id.in_(batch)))
+            connection.execute(self.rules.delete().where(self.rules.c.id.in_(batch)))
 
     def delete_tags(self, data):
         if data.keys() == {"id", "delete_rules"}:
@@ -694,6 +893,7 @@ class SplitTunnelRules:
         if operation == "target" and data["target"] not in interfaces:
             raise RuleError("Choose an existing WireGuard target interface.")
         changes = []
+        hard = self.protected_ports() if any(row["type"] != "ip" for row in rows) else ()
         for row in rows:
             if operation == "scope":
                 patch = {"scope": scope, "peers": peers.get(row["ingress"], [])}
@@ -702,7 +902,9 @@ class SplitTunnelRules:
                 patch = {key: data[key]}
             values = self.validate({**row, **patch}, interfaces)
             if any(row[key] != values[key] for key in patch):
-                self.validate_destination(row["destination"], protected)
+                validate_match(row, hard)
+                if row["type"] != "port":
+                    self.validate_destination(row["destination"], protected)
                 changes.append({"rule_id": row["id"], **{key: values[key] for key in patch}})
         return changes, network
 
@@ -713,5 +915,5 @@ class SplitTunnelRules:
             names = dict(connection.execute(db.select(self.tags.c.id, self.tags.c.name)).all())
             rows = [{**row, "tag_name": names.get(row["tag_id"])} for row in self.rows(connection)
                     if tag_id is None or (row["tag_id"] or "untagged") == tag_id]
-        destinations = "".join(f"{net}\n" for net in dict.fromkeys(row["destination"] for row in rows))
+        destinations = "".join(f"{net}\n" for net in dict.fromkeys(row["destination"] for row in rows if row["type"] == "ip"))
         return {"rules": rows, "destinations": destinations}

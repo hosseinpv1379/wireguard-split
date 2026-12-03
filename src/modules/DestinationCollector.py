@@ -208,9 +208,13 @@ class DestinationCollector:
         self.enrichment = DestinationEnrichment()
         from .DestinationDNS import DestinationDNS
         self.dns = DestinationDNS(split, self.store)
+        from .DestinationExplorer import DestinationExplorer
+        self.explorer = self.store.explorer = DestinationExplorer(
+            self.store, self.gaming, self.dns.domains, enrichment=self.enrichment)
         self.runtime = {"running": False, "lastFlush": None, "accounting": False, "error": None,
                         "warning": None, "lostEvents": 0, "expiredAttribution": 0, "gamingReady": None}
         self.batch = {}
+        self.history_batch = []
         self.batch_id = None
         self.session_batch = []
         self.session_batch_id = None
@@ -376,6 +380,7 @@ class DestinationCollector:
                         next_flush = now + interval
                     if settings["generation"] != self.generation:
                         self.batch.clear()
+                        self.history_batch.clear()
                         self.batch_id = None
                         self.active.clear()
                         self.generation = settings["generation"]
@@ -428,7 +433,7 @@ class DestinationCollector:
                                         gamingReady=capture["id"] if ready else None)
                     next_inventory = now + 5
 
-                if now >= next_flush or max(len(self.batch), len(self.session_batch)) >= BATCH_SIZE:
+                if now >= next_flush or max(len(self.history_batch), len(self.session_batch)) >= BATCH_SIZE:
                     self.flush(cleanup=True)
                     next_flush = now + settings["flushSeconds"]
 
@@ -438,7 +443,7 @@ class DestinationCollector:
                         self.report_loss()
                     elif sender[0] == 0:
                         for event in decoder.parse(data):
-                            if max(len(self.batch), len(self.session_batch)) >= BATCH_SIZE:
+                            if max(len(self.history_batch), len(self.session_batch)) >= BATCH_SIZE:
                                 self.flush(cleanup=True)
                             general = settings["enabled"] and (
                                 not settings["expires"] or time.time() < settings["expires"])
@@ -528,6 +533,7 @@ class DestinationCollector:
         if capture_id and capture and capture_id == capture["id"]:
             self.session_batch.append((capture_id, seen_ms, {**values, **counters}))
         if general:
+            self.history_batch.append((now, {**values, **counters}))
             row = self.batch.setdefault(key, {**values, **dict.fromkeys(COUNTERS, 0)})
             row.update(source=source, path=path, last_seen=now)
             row["first_seen"] = min(row["first_seen"], first_seen)
@@ -538,9 +544,10 @@ class DestinationCollector:
         if self.batch and self.batch_id is None:
             self.batch_id = str(uuid.uuid4())
         if self.store.flush(self.generation, list(self.batch.values()), cleanup,
-                            expired=expired, batch_id=self.batch_id):
+                            expired=expired, batch_id=self.batch_id, history=self.history_batch):
             self.runtime["lastFlush"] = int(time.time())
         self.batch.clear()
+        self.history_batch.clear()
         self.batch_id = None
         if self.session_batch and self.session_batch_id is None:
             self.session_batch_id = str(uuid.uuid4())

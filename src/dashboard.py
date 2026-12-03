@@ -1823,6 +1823,56 @@ def API_GamingGuide_Session(action):
     raise RuleError("Invalid gaming session request.")
 
 
+def destination_admin_key():
+    if g.api_key_authenticated:
+        label = "api:" + request.headers.get("wg-dashboard-apikey", "")
+    else:
+        label = "session:" + str(session["username"])
+    return hashlib.sha256(label.encode()).hexdigest()
+
+
+@app.post(f'{APP_PREFIX}/api/collectedDestinations/explore/<any(list, detail, prefs, savePreset, deletePreset, ignore, unignore, suggest, preview, apply, export):action>')
+@routingAdmin
+def API_ExploreDestinations(action):
+    if destinationCollector is None:
+        return ResponseObject(False, "The destination collector could not initialize. See the panel logs.")
+    request.max_content_length = 2 * 1024 * 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise RuleError("Request body must be a JSON object.")
+    explorer = destinationCollector.explorer
+    admin = destination_admin_key()
+    if action == "prefs":
+        return ResponseObject(data=explorer.prefs(admin))
+    if action in ("savePreset", "deletePreset", "unignore"):
+        kind = "ignore" if action == "unignore" else "preset"
+        explorer.preference(admin, kind, data.get("name"), data.get("value"), action != "savePreset")
+        return ResponseObject(data=explorer.prefs(admin))
+    capture = destinationCollector.gaming.get(data["session"]) if "session" in data else None
+    filters = explorer.validate_filters(data.get("filters", {}))
+    view = data.get("view", "flat")
+    if action == "list":
+        page = collectorInteger(data.get("page", 1), 1, 20000, "Page")
+        result = explorer.rows(admin, filters, view, capture, data.get("within"), page)
+        if capture:
+            result["session"] = capture
+            result["sessionPaths"] = destinationCollector.gaming.paths(capture["id"])
+        return ResponseObject(data=result)
+    if action == "detail":
+        return ResponseObject(data=explorer.details(data.get("ip"), capture))
+    if action == "ignore":
+        return ResponseObject(data=explorer.ignore(admin, filters, data.get("selection"), capture))
+    if action == "suggest":
+        return ResponseObject(data=explorer.suggestions(admin, filters, capture))
+    if action == "export":
+        return ResponseObject(data=explorer.export(admin, filters, view, capture, data.get("format")))
+    token = data.get("token") if action == "apply" else None
+    if action == "apply" and (not isinstance(token, str) or len(token) != 64):
+        raise RuleError("Preview the rule before applying it.")
+    return ResponseObject(data=explorer.workflow(admin, filters, data.get("selection"), capture,
+                                                data.get("options"), token))
+
+
 @app.get(f'{APP_PREFIX}/api/collectedDestinations/status')
 @routingAdmin
 def API_CollectedDestinations_Status():
@@ -1867,37 +1917,32 @@ def API_CollectedDestinations(action):
         return ResponseObject()
     if action == "add":
         if "domain" in data:
-            if "destinations" in data:
+            if "destinations" in data or "matches" in data:
                 raise RuleError("Choose either a domain or individual destinations.")
-            # Read the current retained mapping on the server and reuse safe bulk import.
-            name = data.pop("domain")
-            data["destinations"] = "\n".join(dns_store.addresses(name))
-        destinations = data.get("destinations")
-        if not isinstance(destinations, str):
-            raise RuleError("Provide the selected destination IPs or CIDRs.")
+            # Read the retained mapping and reuse safe bulk import.
+            data["destinations"] = "\n".join(dns_store.addresses(data.pop("domain")))
+        if ("matches" in data) == ("destinations" in data):
+            raise RuleError("Provide either the selected destinations or port matches.")
+        key = "matches" if "matches" in data else "destinations"
+        matches = data.pop(key)
         if "existing" in data:
             rule_id = data["existing"]
             if not isinstance(rule_id, str):
                 raise RuleError("Choose an existing split tunnel rule.")
-            if data.keys() - {"existing", "destinations", "tag_id", "new_tag"}:
+            if data.keys() - {"existing", "tag_id", "new_tag"}:
                 raise RuleError("Request contains unknown fields.")
             with SplitTunnelRules.engine.connect() as connection:
-                rule = connection.execute(SplitTunnelRules.rules.select().where(
-                    SplitTunnelRules.rules.c.id == rule_id)).mappings().one_or_none()
-                members = SplitTunnelRules.tag_members
-                inherited_tag = connection.scalar(sqlalchemy.select(members.c.tag_id).where(
-                    members.c.rule_id == rule_id
-                ))
+                rule = SplitTunnelRules.get_rule(connection, rule_id)
             if rule is None:
                 raise RuleError("Split tunnel rule no longer exists.")
             fields = ("ingress", "target", "scope", "peers", "note", "enabled")
             values = {key: rule[key] for key in fields}
             values.update({key: data[key] for key in ("tag_id", "new_tag") if key in data})
             if "tag_id" not in values and "new_tag" not in values:
-                values["tag_id"] = inherited_tag
+                values["tag_id"] = rule["tag_id"]
         else:
-            values = {key: value for key, value in data.items() if key != "destinations"}
-        SplitTunnelRules.change("import", {**values, "destinations": destinations})
+            values = data
+        SplitTunnelRules.change("import", {**values, key: matches})
         return ResponseObject()
 
     enrichment = destinationCollector.enrichment

@@ -11,6 +11,7 @@ import sqlalchemy as db
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
 from .SplitTunnelRules import INTERFACE, RuleError, destination, overlapping
+from .SplitTunnelPorts import parse_ports, port_protocols
 
 
 DEFAULTS = {"enabled": False, "hours": 0, "flushSeconds": 30, "retentionDays": 7,
@@ -42,6 +43,7 @@ def row_key(ingress, peer, address, protocol, port):
 class DestinationStore:
     def __init__(self, split, migrate=True):
         self.split = split
+        self.explorer = None
         self.engine = split.engine
         self.metadata = db.MetaData()
         self.control = db.Table(
@@ -106,7 +108,7 @@ class DestinationStore:
             raise RuleError("Invalid collector switch.")
         integer(options["flushSeconds"], 5, 600, "Flush interval")
         integer(options["retentionDays"], 1, 90, "Retention")
-        integer(options["maxRows"], 100, 50000, "Row limit")
+        integer(options["maxRows"], 100, 250000, "Row limit")
         integer(options["hours"], 0, 720, "Collection hours")
         valid = {(row["ingress"], row["peer"]) for row in self.clients()}
         excluded = options["excluded"]
@@ -152,6 +154,8 @@ class DestinationStore:
             connection.execute(self.entries.delete())
             if gaming is not None:
                 gaming.clear(connection)
+            if self.explorer is not None:
+                self.explorer.clear(connection)
 
     def upsert(self, connection, rows, table=None):
         if table is None:
@@ -173,8 +177,10 @@ class DestinationStore:
         statement = (insert.on_duplicate_key_update(**changes) if backend == "mysql" else
                      insert.on_conflict_do_update(index_elements=[table.c.key], set_=changes))
         connection.execute(statement, rows)
+        if self.explorer is not None and table is not self.explorer.history:
+            self.explorer.index_addresses(connection, (row["destination"] for row in rows))
 
-    def flush(self, generation, rows, cleanup=True, expired=False, batch_id=None):
+    def flush(self, generation, rows, cleanup=True, expired=False, batch_id=None, history=()):
         table = self.entries
         with self.engine.begin() as connection:
             settings = self.locked_settings(connection)
@@ -186,6 +192,12 @@ class DestinationStore:
                            and (not settings["expires"] or row["last_seen"] < settings["expires"])]
                 if allowed:
                     self.upsert(connection, allowed)
+                    if self.explorer is not None and history:
+                        accepted_keys = {row["key"] for row in allowed}
+                        self.explorer.record(connection, [
+                            (seen, row) for seen, row in history if row["key"] in accepted_keys
+                            and (not settings["expires"] or seen < settings["expires"])
+                        ])
                     if batch_id:
                         options = {key: settings[key] for key in DEFAULTS}
                         connection.execute(self.control.update().where(self.control.c.id == 1).
@@ -202,6 +214,8 @@ class DestinationStore:
                     ).limit(min(excess, 400))).all()
                     connection.execute(table.delete().where(table.c.key.in_(keys)))
                     excess -= len(keys)
+                if self.explorer is not None:
+                    self.explorer.cleanup(connection, threshold)
         return accepted
 
     def info(self):
@@ -290,9 +304,11 @@ class DestinationStore:
                 address = ipaddress.ip_address(row["destination"])
                 if uncovered:
                     net = destination(row["destination"])
-                    if any(overlapping(net, networks)
+                    if any(overlapping(net, networks) and (
+                               not protocol or row["protocol"] == protocol and
+                               any(first <= row["port"] <= last for first, last in ports))
                            for peer in ("", row["peer"])
-                           for networks in rule_index.get((row["ingress"], peer, net.version), ())):
+                           for protocol, ports, networks in rule_index.get((row["ingress"], peer, net.version), ())):
                         continue
                 target = str(address)
                 known = target in known_ips
@@ -351,13 +367,20 @@ class DestinationStore:
     def coverage(self, connection):
         grouped = defaultdict(set)
         for row in self.split.rows(connection):
-            if row["enabled"]:
-                net = destination(row["destination"])
-                peers = ("",) if row["scope"] == "all" else tuple(row["peers"])
-                grouped[row["ingress"], peers, net.version].add(net)
+            if not row["enabled"]:
+                continue
+            kind = row.get("type", "ip")
+            networks = ((ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0"))
+                        if kind == "port" else (destination(row["destination"]),))
+            peers = ("",) if row["scope"] == "all" else tuple(row["peers"])
+            protocols = ("",) if kind == "ip" else port_protocols(row["protocol"])
+            ports = () if kind == "ip" else parse_ports(row["ports"])
+            for net in networks:
+                for protocol in protocols:
+                    grouped[row["ingress"], peers, net.version, protocol, ports].add(net)
         index = defaultdict(list)
-        for (ingress, peers, version), networks in grouped.items():
+        for (ingress, peers, version, protocol, ports), networks in grouped.items():
             collapsed = tuple(ipaddress.collapse_addresses(networks))
             for peer in peers:
-                index[ingress, peer, version].append(collapsed)
+                index[ingress, peer, version].append((protocol, ports, collapsed))
         return index

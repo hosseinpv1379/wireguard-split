@@ -1,12 +1,17 @@
 <script setup>
 import {computed, onMounted, onUnmounted, ref} from "vue";
+import {useRoute} from "vue-router";
 import {fetchGet, fetchPost} from "@/utilities/fetch.js";
 import {DashboardConfigurationStore} from "@/stores/DashboardConfigurationStore.js";
+import SplitTunnelPortFields from "@/components/configurationComponents/splitTunnelPortFields.vue";
 import SplitTunnelTagPicker from "@/components/configurationComponents/splitTunnelTagPicker.vue";
 import LocaleText from "@/components/text/localeText.vue";
 
 const endpoint = "/api/splitTunnelRules";
 const dashboard = DashboardConfigurationStore();
+const route = useRoute();
+const gamePreset = ref(null);
+const emptyMatch = {type: "ip", protocol: "", ports: "", confirm_ports: false};
 const rules = ref([]);
 const tags = ref([]);
 const tagFilter = ref("all");
@@ -39,6 +44,7 @@ const clients = computed(() => {
 	return [...available, ...missing];
 });
 const targets = computed(() => Object.keys(interfaces.value).filter(name => name !== form.value?.ingress));
+const ruleMap = computed(() => Object.fromEntries(rules.value.map(rule => [rule.id, rule])));
 const tagMap = computed(() => Object.fromEntries(tags.value.map(tag => [tag.id, tag])));
 const currentTag = computed(() => tagMap.value[tagFilter.value]);
 const selectedTagRuleCount = computed(() => selectedTagIds.value.reduce(
@@ -51,7 +57,8 @@ const filteredRules = computed(() => {
 	const search = filter.value.trim().toLowerCase();
 	return rules.value.filter(rule =>
 		(tagFilter.value === "all" || (rule.tag_id ?? "untagged") === tagFilter.value) &&
-		[rule.destination, rule.ingress, rule.target, rule.note].some(value => value.toLowerCase().includes(search))
+		[rule.destination, rule.protocol, rule.ports, rule.ingress, rule.target, rule.note]
+			.some(value => value?.toLowerCase().includes(search))
 	);
 });
 const pageCount = computed(() => Math.max(1, Math.ceil(filteredRules.value.length / pageSize)));
@@ -83,17 +90,43 @@ async function refresh() {
 }
 
 function startForm(action, rule) {
+	gamePreset.value = null;
 	tagSelection.value = rule ? rule.tag_id ?? "" : currentTag.value?.id ?? "";
 	tagDraft.value = {name: "", color: "", note: ""};
 	mode.value = action;
 	formError.value = "";
 	form.value = rule ? {
 		id: rule.id, destination: rule.destination, ingress: rule.ingress, target: rule.target,
-		scope: rule.scope, peers: [...rule.peers], note: rule.note, enabled: rule.enabled
+		scope: rule.scope, peers: [...rule.peers], note: rule.note, enabled: rule.enabled,
+		type: rule.type ?? "ip", protocol: rule.protocol ?? "", ports: rule.ports ?? "", confirm_ports: rule.confirm_ports ?? false
 	} : {
-		[action === "import" ? "destinations" : "destination"]: "",
+		...emptyMatch, [action === "import" ? "destinations" : "destination"]: "",
 		ingress: clientInterfaces.value[0] ?? "", target: "", scope: "all", peers: [], note: "", enabled: true
 	};
+}
+
+function ruleLabel(rule) {
+	return [rule.destination || "Any public destination",
+		rule.ports && `${rule.protocol.toUpperCase()} ${rule.ports}`].filter(Boolean).join(" · ");
+}
+
+function chooseGameProtocol(protocol) {
+	const entry = gamePreset.value?.protocols.find(item => item.protocol === protocol && item.ports.length);
+	if (entry) Object.assign(form.value, {type: "port", protocol, ports: entry.ports.join(","), confirm_ports: false});
+}
+
+async function prefillGame() {
+	if (typeof route.query.game !== "string") return;
+	await fetchGet("/api/gamingGuide", {}, result => {
+		const game = result.data?.games.find(item => item.id === route.query.game && item.confidence === "verified");
+		const initial = game?.protocols.find(item => item.ports.length);
+		if (!initial) return;
+		startForm("save");
+		gamePreset.value = game;
+		form.value.scope = "selected";
+		form.value.note = game.name;
+		chooseGameProtocol(initial.protocol);
+	});
 }
 
 function changeIngress() {
@@ -120,7 +153,7 @@ async function change(action, data) {
 }
 
 function removeRule(rule) {
-	if (window.confirm(`Delete the split tunnel rule for ${rule.destination}?`)) {
+	if (window.confirm(`Delete the split tunnel rule for ${ruleLabel(rule)}?`)) {
 		return change("delete", {id: rule.id});
 	}
 }
@@ -129,7 +162,9 @@ function submitRule() {
 	const tag = tagSelection.value === "new"
 		? {new_tag: {...tagDraft.value, color: tagDraft.value.color || null}}
 		: {tag_id: tagSelection.value || null};
-	return change(mode.value, {...form.value, ...tag});
+	const data = {...form.value, ...tag};
+	if (data.type === "port") delete data.destination;
+	return change(mode.value, data);
 }
 
 function selectTag(id) {
@@ -245,8 +280,13 @@ async function exportRules(format) {
 	});
 }
 
-onMounted(() => {
-	refresh();
+onMounted(async () => {
+	await refresh();
+	await prefillGame();
+	if (typeof route.query.rule === "string") {
+		const rule = rules.value.find(item => item.id === route.query.rule);
+		if (rule) startForm("save", rule);
+	}
 	timer = setInterval(() => { if (!busy.value) refresh(); }, 5000);
 });
 onUnmounted(() => clearInterval(timer));
@@ -377,7 +417,16 @@ onUnmounted(() => clearInterval(timer));
 
 		<form v-if="form" class="card card-body mb-3" @submit.prevent="submitRule">
 			<h3 class="h5">{{ mode === 'import' ? 'Bulk import' : form.id ? 'Edit rule' : 'Add rule' }}</h3>
+			<p class="small text-body-secondary">Priority: IP and ports, then IP-only, then ports-only. A winning rule with an unavailable target falls back to normal routing.</p>
 			<div class="row g-3">
+				<label v-if="gamePreset" class="col-12">Documented ports for {{ gamePreset.name }}
+					<select :value="form.protocol" class="form-select mt-1" @change="chooseGameProtocol($event.target.value)">
+						<option v-for="entry in gamePreset.protocols.filter(item => item.ports.length)" :key="entry.protocol" :value="entry.protocol">
+							{{ entry.protocol.toUpperCase() }} · {{ entry.ports.join(', ') }}
+						</option>
+					</select>
+				</label>
+				<SplitTunnelPortFields v-model="form" :allow-port-only="mode !== 'import'" :mtu="interfaces[form.target]?.mtu" />
 				<label class="col-md-4">
 					Client interface
 					<select v-model="form.ingress" class="form-select mt-1" required @change="changeIngress">
@@ -416,7 +465,7 @@ onUnmounted(() => clearInterval(timer));
 					Destinations (one IP or CIDR per line)
 					<textarea v-model="form.destinations" class="form-control mt-1" rows="6" required maxlength="480000" />
 				</label>
-				<label v-else class="col-12">
+				<label v-else-if="form.type !== 'port'" class="col-12">
 					Destination IP or CIDR
 					<input v-model.trim="form.destination" class="form-control mt-1" required maxlength="43" placeholder="203.0.113.0/24">
 				</label>
@@ -461,7 +510,7 @@ onUnmounted(() => clearInterval(timer));
 				</thead>
 				<tbody>
 					<tr v-for="rule in visibleRules" :key="rule.id">
-						<td class="font-monospace">{{ rule.destination }}</td>
+						<td class="font-monospace">{{ ruleLabel(rule) }}</td>
 						<td><span class="badge bg-body-secondary text-body border">
 							<span v-if="tagMap[rule.tag_id]?.color" class="badge rounded-pill me-1" :style="{backgroundColor: tagMap[rule.tag_id].color}">&nbsp;</span>{{ tagMap[rule.tag_id]?.name ?? 'Untagged' }}
 						</span></td>
@@ -472,6 +521,12 @@ onUnmounted(() => clearInterval(timer));
 						<td>
 							<span class="badge" :class="rule.enabled ? 'text-bg-success' : 'text-bg-secondary'">{{ rule.enabled ? 'Enabled' : 'Disabled' }}</span>
 							<div v-if="rule.warning" class="small text-warning-emphasis mt-1">{{ rule.warning }}</div>
+							<details v-if="rule.conflicts?.length" class="small text-warning-emphasis mt-1">
+								<summary>Overlapping routes to different targets</summary>
+								<ul class="mb-0">
+									<li v-for="id in rule.conflicts" :key="id">{{ ruleLabel(ruleMap[id]) }} → {{ ruleMap[id].target }}</li>
+								</ul>
+							</details>
 						</td>
 						<td>
 							<div class="d-flex flex-wrap gap-1">

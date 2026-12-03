@@ -149,6 +149,9 @@ class GamingSessions:
                 ended_at=min(active["deadline"], max(now_ms(), active["started_at"]))))
 
     def remove(self, connection, ids):
+        if self.store.explorer is not None:
+            history = self.store.explorer.history
+            connection.execute(history.delete().where(history.c.session_id.in_(ids)))
         connection.execute(self.destinations.delete().where(self.destinations.c.session_id.in_(ids)))
         connection.execute(self.sessions.delete().where(self.sessions.c.id.in_(ids)))
 
@@ -190,10 +193,12 @@ class GamingSessions:
                     continue
                 closing = session["deadline"] if session["ended_at"] is None else session["ended_at"]
                 rows = {}
+                history = []
                 for seen, values in batch:
                     if (not session["started_at"] <= seen < closing
                             or (values["ingress"], values["peer"]) != client):
                         continue
+                    history.append((seen // 1000, values))
                     key = hashlib.sha256(f"{session_id}:{values['key']}".encode()).hexdigest()
                     current = rows.get(key)
                     if current is None:
@@ -207,6 +212,8 @@ class GamingSessions:
                 if not rows:
                     continue
                 self.store.upsert(connection, list(rows.values()), table=table)
+                if self.store.explorer is not None:
+                    self.store.explorer.record(connection, history, session_id)
                 connection.execute(self.sessions.update().where(self.sessions.c.id == session_id).values(
                     last_batch=batch_id))
                 predicate = table.c.session_id == session_id

@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -169,9 +170,10 @@ class SplitTunnelRouting:
         handle = table["handle"] if table else None
         if not chains and not table:
             return []
+        live = None
         if table and handle != self.table_handle:
-            objects = nft_objects(run("nft", "-j", "-t", "list", "table", "inet", self.table), "chain")
-            if not any(entry["name"] == self.owner for entry in objects):
+            live = run("nft", "-j", "-t", "list", "table", "inet", self.table)
+            if not any(entry["name"] == self.owner for entry in nft_objects(live, "chain")):
                 raise RoutingError(f"nftables table {self.table} is already in use.")
         if not chains:
             return [f"delete table inet {self.table}"]
@@ -179,11 +181,28 @@ class SplitTunnelRouting:
         prefix = f"inet {self.table}"
         batch = []
         old_sets, old_chains = self.sets, self.chains
-        if not table or handle != self.table_handle:
-            if table:
-                batch.append(f"delete table {prefix}")
+        if not table:
             batch.extend((f"add table {prefix}", f"add chain {prefix} {self.owner}"))
             old_sets, old_chains = {}, {}
+        elif live:
+            live_sets = nft_objects(live, "set")
+            kept = {entry["name"]: sets[entry["name"]] for entry in live_sets
+                    if entry["name"] in sets and sets[entry["name"]][0] in ("fallback4", "fallback6")
+                    and "timeout" in entry.get("flags", [])}
+            if kept:
+                # A panel restart may find live fail-open tuples that outlived conntrack.
+                # Rebuild the static rules without discarding these temporary entries.
+                names = [entry["name"] for entry in nft_objects(live, "chain") if entry["name"] != self.owner]
+                if any(not re.fullmatch(r"[a-zA-Z0-9_]+", name)
+                       for name in [*names, *(entry["name"] for entry in live_sets)]):
+                    raise RoutingError(f"Unexpected object name in owned table {self.table}.")
+                batch.extend(f"flush chain {prefix} {name}" for name in names)
+                batch.extend(f"delete chain {prefix} {name}" for name in names)
+                batch.extend(f"delete set {prefix} {entry['name']}" for entry in live_sets
+                             if entry["name"] not in kept)
+            else:
+                batch.extend((f"delete table {prefix}", f"add table {prefix}", f"add chain {prefix} {self.owner}"))
+            old_sets, old_chains = kept, {}
 
         for name, (family, interval, values) in sets.items():
             if name in old_sets and old_sets[name] == sets[name]:
@@ -192,7 +211,13 @@ class SplitTunnelRouting:
                 batch.append(f"flush set {prefix} {name}")
             else:
                 flags = " flags interval;" if interval else ""
-                batch.append(f"add set {prefix} {name} {{ type ipv{family}_addr;{flags} }}")
+                if family in ("fallback4", "fallback6"):
+                    address = f"ipv{family[-1]}_addr"
+                    datatype = f"iface_index . {address} . {address} . inet_proto . inet_service . inet_service"
+                    flags = " flags dynamic,timeout; timeout 180s; size 65536;"
+                else:
+                    datatype = "inet_service" if family == "port" else f"ipv{family}_addr"
+                batch.append(f"add set {prefix} {name} {{ type {datatype};{flags} }}")
             for offset in range(0, len(values), 512):
                 elements = ", ".join(values[offset:offset + 512])
                 batch.append(f"add element {prefix} {name} {{ {elements} }}")
