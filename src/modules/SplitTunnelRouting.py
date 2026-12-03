@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from shutil import which
 
@@ -72,7 +73,7 @@ class SplitTunnelRouting:
         self.chains = {}
         self.table_handle = None
 
-    def snapshot(self):
+    def snapshot(self, first_name="before-first-change.json"):
         data = {
             "nftables": run("nft", "list", "ruleset"),
             "ip4_rules": run("ip", "-4", "rule", "show"),
@@ -90,7 +91,7 @@ class SplitTunnelRouting:
                 json.dump(data, handle, indent=2)
                 handle.flush()
                 os.fsync(handle.fileno())
-                first = self.state_path / "before-first-change.json"
+                first = self.state_path / first_name
                 if not first.exists():
                     os.link(path, first)
                 path.replace(self.state_path / "before-last-change.json")
@@ -128,6 +129,8 @@ class SplitTunnelRouting:
             policies = ip_json(f"-{family}", "rule", "show")
             routes = ip_json(f"-{family}", "route", "show", "table", "all")
             for name, slot in slots.items():
+                if name == "@direct":
+                    continue
                 table = TABLE_BASE + slot
                 enabled = (name, family) in active
                 own = [entry for entry in policies if self.own_policy(entry, slot)]
@@ -211,13 +214,18 @@ class SplitTunnelRouting:
                 batch.append(f"flush set {prefix} {name}")
             else:
                 flags = " flags interval;" if interval else ""
-                if family in ("fallback4", "fallback6"):
+                if family == "trial":
+                    datatype, flags = "nf_proto", " flags timeout;"
+                elif family in ("fallback4", "fallback6"):
                     address = f"ipv{family[-1]}_addr"
                     datatype = f"iface_index . {address} . {address} . inet_proto . inet_service . inet_service"
                     flags = " flags dynamic,timeout; timeout 180s; size 65536;"
                 else:
-                    datatype = "inet_service" if family == "port" else f"ipv{family}_addr"
+                    datatype = {"port": "inet_service", "nf_proto": "nf_proto"}.get(family, f"ipv{family}_addr")
                 batch.append(f"add set {prefix} {name} {{ type {datatype};{flags} }}")
+            if family == "trial":
+                remaining = values[0] - int(time.time())
+                values = tuple(f"ipv{version} timeout {remaining}s" for version in (4, 6)) if remaining > 0 else ()
             for offset in range(0, len(values), 512):
                 elements = ", ".join(values[offset:offset + 512])
                 batch.append(f"add element {prefix} {name} {{ {elements} }}")

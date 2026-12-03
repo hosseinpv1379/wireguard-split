@@ -32,7 +32,19 @@ const busy = ref(false);
 const filter = ref("");
 const page = ref(1);
 const pageSize = 50;
+const direct = "@direct";
+const isWildcard = value => ["*", "0.0.0.0/0", "::/0"].includes(value);
+const wildcardDraft = computed(() => isWildcard(form.value?.destination));
+const backup = ref("");
+const healthSettings = ref(null);
+const clock = ref(Math.floor(Date.now() / 1000));
+const dryRun = ref(null);
+const warnings = ref("");
+const effectiveForm = ref({ingress: "", peer: "", destination: "", protocol: "", port: 0});
+const effectiveResults = ref(null);
+const testerPeers = computed(() => Object.values(interfaces.value[effectiveForm.value.ingress]?.peers ?? {}));
 let timer;
+let ticker;
 let refreshing = false;
 
 const clientInterfaces = computed(() => Object.keys(interfaces.value).filter(name => interfaces.value[name].managed));
@@ -81,6 +93,9 @@ async function refresh() {
 				tagOperation.value = null;
 			}
 			interfaces.value = result.data.interfaces;
+			backup.value = result.data.wildcardBackup ?? "";
+			healthSettings.value = result.data.healthSettings ?? null;
+			if (!effectiveForm.value.ingress) effectiveForm.value.ingress = clientInterfaces.value[0] ?? "";
 			applyError.value = result.data.error ?? "";
 			page.value = Math.min(page.value, pageCount.value);
 		});
@@ -90,6 +105,7 @@ async function refresh() {
 }
 
 function startForm(action, rule) {
+	dryRun.value = null;
 	gamePreset.value = null;
 	tagSelection.value = rule ? rule.tag_id ?? "" : currentTag.value?.id ?? "";
 	tagDraft.value = {name: "", color: "", note: ""};
@@ -98,7 +114,7 @@ function startForm(action, rule) {
 	form.value = rule ? {
 		id: rule.id, destination: rule.destination, ingress: rule.ingress, target: rule.target,
 		scope: rule.scope, peers: [...rule.peers], note: rule.note, enabled: rule.enabled,
-		type: rule.type ?? "ip", protocol: rule.protocol ?? "", ports: rule.ports ?? "", confirm_ports: rule.confirm_ports ?? false
+		type: rule.type === "wildcard" ? "ip" : rule.type ?? "ip", protocol: rule.protocol ?? "", ports: rule.ports ?? "", confirm_ports: rule.confirm_ports ?? false
 	} : {
 		...emptyMatch, [action === "import" ? "destinations" : "destination"]: "",
 		ingress: clientInterfaces.value[0] ?? "", target: "", scope: "all", peers: [], note: "", enabled: true
@@ -106,7 +122,7 @@ function startForm(action, rule) {
 }
 
 function ruleLabel(rule) {
-	return [rule.destination || "Any public destination",
+	return [rule.type === "wildcard" ? "* · ALL TRAFFIC" : rule.destination || "Any public destination",
 		rule.ports && `${rule.protocol.toUpperCase()} ${rule.ports}`].filter(Boolean).join(" · ");
 }
 
@@ -158,13 +174,75 @@ function removeRule(rule) {
 	}
 }
 
-function submitRule() {
+const safetyText = "This sends all matching forwarded traffic through the target. Server addresses, SSH, panel and WireGuard ports, tunnel endpoints, local networks and local DNS stay direct. IPv6 is blocked for the scope if the healthy target lacks a full IPv6 route. Confirm the test within 60 seconds or the rule will be disabled.";
+
+function draftRule() {
 	const tag = tagSelection.value === "new"
 		? {new_tag: {...tagDraft.value, color: tagDraft.value.color || null}}
 		: {tag_id: tagSelection.value || null};
 	const data = {...form.value, ...tag};
+	if (wildcardDraft.value && (data.type !== "ip" || data.target === direct)) {
+		formError.value = "A wildcard requires the IP-only rule type and a tunnel target.";
+		return null;
+	}
 	if (data.type === "port") delete data.destination;
+	return data;
+}
+
+function submitRule() {
+	const data = draftRule();
+	if (!data) return;
+	if (wildcardDraft.value && data.enabled) {
+		if (!window.confirm(safetyText)) return;
+		data.safe_enable = true;
+	}
 	return change(mode.value, data);
+}
+
+function toggleRule(rule) {
+	const payload = {id: rule.id, enabled: !rule.enabled};
+	if (rule.type === "wildcard" && !rule.enabled) {
+		if (!window.confirm(safetyText)) return;
+		payload.safe_enable = true;
+	}
+	return change("toggle", payload);
+}
+
+async function wildcardAction(action, data, onSuccess) {
+	if (busy.value) return;
+	busy.value = true;
+	warnings.value = "";
+	try {
+		await fetchPost(`${endpoint}/wildcard/${action}`, data, result => {
+			if (!result.status) {
+				warnings.value = result.message;
+				return;
+			}
+			onSuccess?.(result.data);
+		});
+		if (!["preview", "effective"].includes(action)) await refresh();
+	} finally {
+		busy.value = false;
+	}
+}
+
+function previewDraft() {
+	const data = draftRule();
+	if (data) return wildcardAction("preview", {...data, enabled: true}, result => dryRun.value = result);
+}
+
+function testRoute() {
+	return wildcardAction("effective", {...effectiveForm.value, port: Number(effectiveForm.value.port || 0)},
+		result => effectiveResults.value = result);
+}
+
+function disconnect(rule) {
+	if (!window.confirm("Remove tracked connections for the selected client addresses? Existing sessions may disconnect.")) return;
+	return wildcardAction("disconnect", {id: rule.id, confirm: true}, result => {
+		const message = result.failed.length ? "Some client addresses could not be disconnected." :
+			`Cleared connection tracking for ${result.clients} client addresses.`;
+		dashboard.newMessage("Split Tunnel Rules", message, result.failed.length ? "warning" : "success");
+	});
 }
 
 function selectTag(id) {
@@ -287,9 +365,10 @@ onMounted(async () => {
 		const rule = rules.value.find(item => item.id === route.query.rule);
 		if (rule) startForm("save", rule);
 	}
-	timer = setInterval(() => { if (!busy.value) refresh(); }, 5000);
+	timer = setInterval(() => { if (!busy.value) refresh(); }, 3000);
+	ticker = setInterval(() => clock.value = Math.floor(Date.now() / 1000), 1000);
 });
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => {clearInterval(timer); clearInterval(ticker);});
 </script>
 
 <template>
@@ -298,13 +377,42 @@ onUnmounted(() => clearInterval(timer));
 			<h2 class="h4 mb-0"><LocaleText t="Split Tunnel Rules" /></h2>
 			<div class="d-flex flex-wrap gap-2">
 				<button class="btn btn-primary" :disabled="busy || !clientInterfaces.length" @click="startForm('save')">Add rule</button>
+				<button class="btn btn-outline-danger" :disabled="busy || !rules.some(rule => rule.type === 'wildcard' && rule.enabled)"
+					@click="wildcardAction('disableAll', {confirm: true}, data => warnings = data.warning ?? '')">Disable all wildcard rules</button>
 				<button class="btn btn-outline-secondary" :disabled="busy || !clientInterfaces.length" @click="startForm('import')">Bulk import</button>
 				<button class="btn btn-outline-secondary" :disabled="!(currentTag?.rule_count ?? (tagFilter === 'untagged' ? untaggedCount : rules.length))" @click="exportRules('txt')">Export IP/CIDRs</button>
 				<button class="btn btn-outline-secondary" :disabled="!rules.length" @click="exportRules('json')">Export all rules</button>
 			</div>
 		</div>
 
-		<div v-if="applyError" class="alert alert-warning" role="alert">{{ applyError }}</div>
+		<div v-if="applyError || warnings" class="alert alert-warning" role="alert">{{ warnings || applyError }}</div>
+		<details class="card card-body mb-3">
+			<summary class="h6 mb-0">Effective routing for a new flow</summary>
+			<form class="row g-2 align-items-end mt-1" @submit.prevent="testRoute">
+				<label class="col-md-3">Client interface
+					<select v-model="effectiveForm.ingress" required class="form-select" @change="effectiveForm.peer = ''">
+						<option v-for="name in clientInterfaces" :key="name" :value="name">{{ name }}</option>
+					</select>
+				</label>
+				<label class="col-md-3">Client
+					<select v-model="effectiveForm.peer" required class="form-select">
+						<option disabled value="">Choose a client</option>
+						<option v-for="peer in testerPeers" :key="peer.id" :value="peer.id">{{ peer.name }}</option>
+					</select>
+				</label>
+				<label class="col-md-3">Test IP<input v-model.trim="effectiveForm.destination" maxlength="43" required class="form-control"></label>
+				<label class="col-md-1">Protocol<select v-model="effectiveForm.protocol" class="form-select">
+					<option value="">Any</option><option value="tcp">TCP</option><option value="udp">UDP</option>
+				</select></label>
+				<label class="col-md-2">Port<input v-model.number="effectiveForm.port" type="number" min="0" max="65535" class="form-control"></label>
+				<div class="col-auto"><button class="btn btn-outline-primary" :disabled="busy">Test route</button></div>
+			</form>
+			<p v-if="effectiveResults" class="small mt-2 mb-0" role="status">
+				<strong>{{ effectiveResults.path }}</strong> · {{ effectiveResults.reason }}
+				<span v-if="effectiveResults.mark"> · mark {{ effectiveResults.mark }} · table {{ effectiveResults.table }}</span>
+				<button v-if="effectiveResults.rule && ruleMap[effectiveResults.rule]" class="btn btn-sm btn-link" @click="startForm('save', ruleMap[effectiveResults.rule])">Winning rule</button>
+			</p>
+		</details>
 
 		<nav class="d-flex flex-wrap gap-2 mb-3" aria-label="Filter by tag">
 			<button class="btn btn-sm" :class="tagFilter === 'all' ? 'btn-primary' : 'btn-outline-secondary'" :aria-pressed="tagFilter === 'all'" @click="selectTag('all')">All ({{ rules.length }})</button>
@@ -312,6 +420,7 @@ onUnmounted(() => clearInterval(timer));
 			<button v-for="tag in tags" :key="tag.id" class="btn btn-sm"
 				:class="tagFilter === tag.id ? 'btn-primary' : 'btn-outline-secondary'" :aria-pressed="tagFilter === tag.id" @click="selectTag(tag.id)">
 				<span v-if="tag.color" class="badge rounded-pill me-1" :style="{backgroundColor: tag.color}">&nbsp;</span>{{ tag.name }} ({{ tag.rule_count }}) · {{ tagState(tag) }}
+				<span v-if="tag.wildcard_count" class="badge text-bg-danger ms-1">ALL TRAFFIC</span>
 			</button>
 			<button class="btn btn-sm btn-outline-primary" :disabled="busy" @click="editTag()">New tag</button>
 			<button v-if="tags.length && !selectingTags" class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="startTagSelection">Select tags</button>
@@ -379,6 +488,7 @@ onUnmounted(() => clearInterval(timer));
 			<label v-if="tagOperation.operation === 'target'">New target interface
 				<select v-model="tagOperation.target" class="form-select" required>
 					<option value="">Choose an interface</option>
+					<option v-if="!currentTag.wildcard_count" :value="direct">Direct (main route)</option>
 					<option v-for="name in Object.keys(interfaces).filter(name => !tagIngresses.includes(name))" :key="name" :value="name">{{ name }} ({{ interfaces[name].up ? 'Up' : 'Down' }})</option>
 				</select>
 			</label>
@@ -417,7 +527,7 @@ onUnmounted(() => clearInterval(timer));
 
 		<form v-if="form" class="card card-body mb-3" @submit.prevent="submitRule">
 			<h3 class="h5">{{ mode === 'import' ? 'Bulk import' : form.id ? 'Edit rule' : 'Add rule' }}</h3>
-			<p class="small text-body-secondary">Priority: IP and ports, then IP-only, then ports-only. A winning rule with an unavailable target falls back to normal routing.</p>
+			<p class="small text-body-secondary">Priority: protected exceptions, Direct, IP and ports, IP-only, ports-only, wildcard, then main. An unavailable target falls back to normal routing.</p>
 			<div class="row g-3">
 				<label v-if="gamePreset" class="col-12">Documented ports for {{ gamePreset.name }}
 					<select :value="form.protocol" class="form-select mt-1" @change="chooseGameProtocol($event.target.value)">
@@ -438,8 +548,9 @@ onUnmounted(() => clearInterval(timer));
 				<label class="col-md-4">
 					Target interface
 					<select v-model="form.target" class="form-select mt-1" required>
-						<option v-if="form.target && !targets.includes(form.target)" :value="form.target" disabled>{{ form.target }} (missing)</option>
+						<option v-if="form.target && form.target !== direct && !targets.includes(form.target)" :value="form.target" disabled>{{ form.target }} (missing)</option>
 						<option disabled value="">Choose an interface</option>
+						<option v-if="!wildcardDraft" :value="direct">Direct (main route)</option>
 						<option v-for="name in targets" :key="name" :value="name">{{ name }} ({{ interfaces[name].up ? 'up' : 'down' }})</option>
 					</select>
 				</label>
@@ -466,9 +577,16 @@ onUnmounted(() => clearInterval(timer));
 					<textarea v-model="form.destinations" class="form-control mt-1" rows="6" required maxlength="480000" />
 				</label>
 				<label v-else-if="form.type !== 'port'" class="col-12">
-					Destination IP or CIDR
-					<input v-model.trim="form.destination" class="form-control mt-1" required maxlength="43" placeholder="203.0.113.0/24">
+					Destination IP, CIDR or *
+					<input v-model.trim="form.destination" class="form-control mt-1" required maxlength="43" placeholder="203.0.113.0/24 or *" @input="dryRun = null">
 				</label>
+				<div v-if="wildcardDraft" class="col-12">
+					<div class="alert alert-danger mb-0">
+						<strong class="badge text-bg-danger">ALL TRAFFIC</strong>
+						<p class="mb-1">{{ safetyText }}</p>
+						<small>IPv4 needs an active peer with AllowedIPs 0.0.0.0/0. Keep SSH available for recovery.</small>
+					</div>
+				</div>
 				<div class="col-12">
 					<SplitTunnelTagPicker v-model="tagSelection" v-model:draft="tagDraft" :tags="tags" />
 				</div>
@@ -481,11 +599,17 @@ onUnmounted(() => clearInterval(timer));
 					Enabled
 				</label>
 			</div>
+			<details v-if="dryRun" open class="border rounded p-2 mt-3">
+				<summary>Kernel changes once the target is healthy</summary>
+				<div v-for="warning in dryRun.warnings" :key="warning" class="text-warning-emphasis">{{ warning }}</div>
+				<pre class="small mb-0">{{ [...dryRun.before.map(args => args.join(' ')), dryRun.nft, ...dryRun.after.map(args => args.join(' '))].filter(Boolean).join('\n') }}</pre>
+			</details>
 			<div v-if="formError" class="alert alert-danger mt-3 mb-0" role="alert">{{ formError }}</div>
 			<div class="d-flex gap-2 mt-3">
 				<button class="btn btn-primary" :disabled="busy || (form.scope === 'selected' && !form.peers.length)" type="submit">
 					{{ mode === 'import' ? 'Import' : 'Save rule' }}
 				</button>
+				<button v-if="wildcardDraft" class="btn btn-outline-secondary" type="button" :disabled="busy" @click="previewDraft">Dry run</button>
 				<button class="btn btn-outline-secondary" type="button" :disabled="busy" @click="form = null">Cancel</button>
 			</div>
 		</form>
@@ -515,11 +639,21 @@ onUnmounted(() => clearInterval(timer));
 							<span v-if="tagMap[rule.tag_id]?.color" class="badge rounded-pill me-1" :style="{backgroundColor: tagMap[rule.tag_id].color}">&nbsp;</span>{{ tagMap[rule.tag_id]?.name ?? 'Untagged' }}
 						</span></td>
 						<td>{{ rule.ingress }}</td>
-						<td>{{ rule.target }} <small class="text-body-secondary">{{ rule.targetUp === undefined ? 'Unknown' : rule.targetUp ? 'Up' : 'Down' }}</small></td>
+						<td>{{ rule.target === direct ? 'Direct (main route)' : rule.target }} <small v-if="rule.target !== direct" class="text-body-secondary">{{ rule.targetUp === undefined ? 'Unknown' : rule.targetUp ? 'Up' : 'Down' }}</small></td>
 						<td>{{ rule.scope === 'all' ? 'All clients' : `Selected clients (${rule.peers.length})` }}</td>
 						<td class="text-break">{{ rule.note }}</td>
 						<td>
 							<span class="badge" :class="rule.enabled ? 'text-bg-success' : 'text-bg-secondary'">{{ rule.enabled ? 'Enabled' : 'Disabled' }}</span>
+							<div v-if="rule.type === 'wildcard'" class="small mt-1">
+								<span class="badge" :class="rule.health === 'healthy' ? 'text-bg-success' : rule.enabled ? 'text-bg-danger' : 'text-bg-secondary'">{{ rule.health ?? 'unknown' }}</span>
+								<span v-if="rule.enabled && rule.health !== 'healthy'"> · fail-open</span>
+								<div v-if="rule.healthReason" class="text-danger">{{ rule.healthReason }}</div>
+								<div v-if="rule.lastHealthChange">Last health change {{ new Date(rule.lastHealthChange * 1000).toLocaleString() }}</div>
+								<div>While healthy, IPv6 {{ rule.ipv6 === 'tunnel' ? 'uses the tunnel' : 'is blocked for this scope' }}.</div>
+								<div v-if="rule.recommendedMss">IPv4 TCP MSS {{ rule.recommendedMss }}</div>
+								<div v-for="warning in rule.systemWarnings" :key="warning" class="text-warning-emphasis">{{ warning }}</div>
+								<div v-if="rule.trialExpires" class="fw-semibold">Trial · {{ Math.max(0, rule.trialExpires - clock) }}s</div>
+							</div>
 							<div v-if="rule.warning" class="small text-warning-emphasis mt-1">{{ rule.warning }}</div>
 							<details v-if="rule.conflicts?.length" class="small text-warning-emphasis mt-1">
 								<summary>Overlapping routes to different targets</summary>
@@ -531,9 +665,12 @@ onUnmounted(() => clearInterval(timer));
 						<td>
 							<div class="d-flex flex-wrap gap-1">
 								<button class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="startForm('save', rule)">Edit</button>
-								<button class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="change('toggle', {id: rule.id, enabled: !rule.enabled})">
+								<button class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="toggleRule(rule)">
 									{{ rule.enabled ? 'Disable' : 'Enable' }}
 								</button>
+								<button v-if="rule.trialExpires" class="btn btn-sm btn-danger" :disabled="busy || rule.health !== 'healthy' || clock >= rule.trialExpires"
+									@click="wildcardAction('confirm', {id: rule.id})">Confirm, everything works</button>
+								<button v-if="rule.type === 'wildcard'" class="btn btn-sm btn-outline-secondary" :disabled="busy" @click="disconnect(rule)">Disconnect scoped flows</button>
 								<button class="btn btn-sm btn-outline-danger" :disabled="busy" @click="removeRule(rule)">Delete</button>
 							</div>
 						</td>
@@ -542,6 +679,10 @@ onUnmounted(() => clearInterval(timer));
 			</table>
 		</div>
 		<p v-else class="text-body-secondary">{{ rules.length ? 'No matching rules.' : 'No split tunnel rules yet.' }}</p>
+		<div v-if="rules.some(rule => rule.type === 'wildcard')" class="small text-body-secondary mt-2">
+			<div v-if="backup">First wildcard backup: <code>{{ backup }}</code></div>
+			<div v-if="healthSettings">Health checks every {{ healthSettings.interval }}s · handshake age {{ healthSettings.handshakeAge }}s · fail after {{ healthSettings.failures }} · recover after {{ healthSettings.recoveries }}</div>
+		</div>
 		<nav v-if="pageCount > 1" class="d-flex align-items-center gap-2" aria-label="Rule pages">
 			<button class="btn btn-sm btn-outline-secondary" :disabled="page === 1" @click="page--">Previous</button>
 			<span>{{ page }} / {{ pageCount }}</span>

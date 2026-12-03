@@ -1,5 +1,7 @@
 # Split Tunnel Rules
 
+For full-tunnel client scopes and emergency disable, see [Wildcard Split Tunnel](SPLIT_TUNNEL_WILDCARD.md).
+
 For protocol and destination-port matches, see [Port-based Split Tunnel](SPLIT_TUNNEL_PORTS.md).
 
 In the WGDashboard admin panel, open **Split Tunnel Rules**. Choose the client-facing WireGuard interface, an outbound WireGuard interface, and a destination IP or CIDR. A CIDR must start at its network address. Choose **All clients** or select specific peers on the client interface. Peer source matching uses the live, individual tunnel addresses assigned as `/32` or `/128` on the server. A peer that has only routed subnets needs a separate host entry for its own tunnel address.

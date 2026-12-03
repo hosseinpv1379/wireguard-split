@@ -1775,8 +1775,28 @@ def API_SplitTunnelRules_Export():
 @routingAdmin
 def API_SplitTunnelRules_Change(action):
     request.max_content_length = 2 * 1024 * 1024
-    SplitTunnelRules.change(action, request.get_json(silent=True))
-    return ResponseObject()
+    return ResponseObject(data=SplitTunnelRules.change(action, request.get_json(silent=True)))
+
+
+@app.post(f'{APP_PREFIX}/api/splitTunnelRules/wildcard/<any(preview, effective, confirm, disconnect, disableAll):action>')
+@routingAdmin
+def API_SplitTunnelWildcard(action):
+    request.max_content_length = 2 * 1024 * 1024
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        raise RuleError("Request body must be a JSON object.")
+    if action == "preview":
+        return ResponseObject(data=SplitTunnelRules.wildcard_preview(data))
+    if action == "effective":
+        return ResponseObject(data=SplitTunnelRules.effective(data))
+    if action == "confirm" and set(data) == {"id"}:
+        SplitTunnelRules.confirm_wildcard(data["id"])
+        return ResponseObject()
+    if action == "disconnect" and set(data) == {"id", "confirm"} and data["confirm"] is True:
+        return ResponseObject(data=SplitTunnelRules.disconnect_wildcard(data["id"]))
+    if action == "disableAll" and data == {"confirm": True}:
+        return ResponseObject(data=SplitTunnelRules.disable_wildcards())
+    raise RuleError("Provide the required confirmation.")
 
 @app.post(f'{APP_PREFIX}/api/splitTunnelTags/<any(save, delete, bulk):action>')
 @routingAdmin

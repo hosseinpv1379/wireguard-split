@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import socket
+import subprocess
 import time
 import uuid
 from bisect import bisect_right
@@ -23,6 +24,8 @@ from .SplitTunnelPorts import (IP_MATCH, MATCH_FIELDS, conflicts, merge_ranges, 
                                port_protocols, port_table, port_text, reservation_table, validate_match)
 from .SplitTunnelRouting import (MARK_PREFIX, MASK, SLOTS, TABLE_BASE, RoutingError, SplitTunnelRouting,
                                  collapse, ip_json, mark, run)
+from .SplitTunnelWildcard import (ALIASES, DIRECT, LABEL, TRIAL_SECONDS, WILDCARD, WildcardState,
+                                  overlaps_ids, source_networks, trial_table)
 
 
 MAX_IMPORT = 10000
@@ -113,6 +116,7 @@ class SplitTunnelRules:
             db.Column("enabled", db.Boolean, nullable=False),
         )
         self.port_matches = port_table(metadata, self.rules)
+        self.wildcard_trials = trial_table(metadata, self.rules)
         self.port_reservations = reservation_table(metadata, self.targets)
         try:
             self.boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -137,6 +141,7 @@ class SplitTunnelRules:
         self.routing = SplitTunnelRouting(self.state_path)
         self.error = None
         self.resolved_endpoints = {}
+        self.wildcard = WildcardState(self)
 
     @contextmanager
     def lock(self):
@@ -147,10 +152,11 @@ class SplitTunnelRules:
 
     def rule_query(self):
         match = self.port_matches
-        return db.select(self.rules, self.tag_members.c.tag_id,
+        return db.select(self.rules, self.tag_members.c.tag_id, self.wildcard_trials.c.expires.label("trialExpires"),
                          *(match.c[key] for key in IP_MATCH)).outerjoin_from(
             self.rules, self.tag_members, self.rules.c.id == self.tag_members.c.rule_id
-        ).outerjoin_from(self.rules, match, self.rules.c.id == match.c.rule_id)
+        ).outerjoin_from(self.rules, match, self.rules.c.id == match.c.rule_id).outerjoin_from(
+            self.rules, self.wildcard_trials, self.rules.c.id == self.wildcard_trials.c.rule_id)
 
     @staticmethod
     def rule_values(row):
@@ -203,13 +209,14 @@ class SplitTunnelRules:
         return tag_id
 
     def get_tags(self, connection, rows, interfaces):
-        summaries = defaultdict(lambda: {"rule_count": 0, "enabled_count": 0, "targets": {}})
+        summaries = defaultdict(lambda: {"rule_count": 0, "enabled_count": 0, "wildcard_count": 0, "targets": {}})
         for row in rows:
             summary = summaries[row["tag_id"]]
             summary["rule_count"] += 1
             summary["enabled_count"] += int(row["enabled"])
+            summary["wildcard_count"] += int(row["type"] == "wildcard")
             summary["targets"][row["target"]] = (
-                None if interfaces is None else bool(interfaces.get(row["target"], {}).get("up"))
+                None if interfaces is None else row["target"] == DIRECT or bool(interfaces.get(row["target"], {}).get("up"))
             )
         return [{**tag, **summaries[tag["id"]]} for tag in connection.execute(
             self.tags.select().order_by(self.tags.c.name)
@@ -293,16 +300,24 @@ class SplitTunnelRules:
             usable = bool(endpoint and endpoint != "(none)")
             routes[name].extend((network, usable) for network in networks)
 
+        endpoint_peers = defaultdict(set)
+        for (name, peer), endpoint in endpoints.items():
+            if endpoint and endpoint != "(none)":
+                endpoint_peers[name].add(peer)
         for name in interfaces.keys() | devices.keys():
             info = interfaces.setdefault(name, {"managed": False, "peers": {}})
             live = links.get(name, {})
             info["up"] = name in devices and "UP" in live.get("flags", []) and "master" not in live
             info["mtu"] = live.get("mtu", 0)
+            info["protocol"] = devices.get(name)
+            info["endpoint_peers"] = endpoint_peers[name]
             addresses_on_link = [address for address in live.get("addr_info", [])
                                  if address["family"] in ("inet", "inet6") and address["scope"] in (0, "0", "global")
                                  and not (address.get("tentative") or address.get("dadfailed"))]
             info["families"] = {4 if address["family"] == "inet" else 6 for address in addresses_on_link}
             info["local_addresses"] = [str(ipaddress.ip_address(address["local"])) for address in addresses_on_link]
+            info["local_networks"] = [str(ipaddress.ip_network((address["local"], address["prefixlen"]), strict=False))
+                                      for address in addresses_on_link]
             if name in targets:
                 info["reachable"] = {version: usable_networks(routes[name], version) for version in (4, 6)}
         return interfaces, allowed, self.protected(addresses, endpoints) if protect else None
@@ -311,8 +326,9 @@ class SplitTunnelRules:
         ingress, target = data.get("ingress"), data.get("target")
         if not isinstance(ingress, str) or not INTERFACE.fullmatch(ingress) or not interfaces.get(ingress, {}).get("managed"):
             raise RuleError("Choose a WireGuard client interface managed by the panel.")
-        if not isinstance(target, str) or not INTERFACE.fullmatch(target) or target not in interfaces or target == ingress:
-            raise RuleError("Choose a different, existing WireGuard target interface.")
+        if target != DIRECT and (not isinstance(target, str) or not INTERFACE.fullmatch(target)
+                                 or target not in interfaces or target == ingress):
+            raise RuleError("Choose Direct or a different, existing WireGuard target interface.")
         scope, peers = data.get("scope"), data.get("peers")
         if scope not in ("all", "selected") or not isinstance(peers, list) or type(data.get("enabled")) is not bool:
             raise RuleError("Provide a valid scope, client list and enabled status.")
@@ -356,16 +372,22 @@ class SplitTunnelRules:
                 ports.update(range(lo, hi + 1))
         return ports
 
-    def desired(self, rows, slots, network):
+    def desired(self, rows, slots, network, assume_healthy=False):
         interfaces, allowed, protected = network
         groups = defaultdict(list)
         clients = defaultdict(dict)
         for (ingress, peer), networks in allowed.items():
             clients[ingress][peer] = networks
-        port_rows = [row for row in rows if row["enabled"] and row.get("type", "ip") != "ip"]
-        hard_ports = self.protected_ports() if port_rows else set()
+        wildcards = [row for row in rows if row["enabled"] and row.get("type") == "wildcard"
+                     and (not row.get("trialExpires") or row["trialExpires"] > time.time())]
+        port_rows = [row for row in rows if row["enabled"] and row.get("type") in ("port", "ip-port")]
+        tracking = port_rows or wildcards or any(row.get("type") == "wildcard" for row in rows)
+        hard_ports = self.protected_ports() if tracking else set()
+        endpoint_errors = []
+        if wildcards:
+            protected, endpoint_errors = self.wildcard.protections(interfaces, protected)
         for row in rows:
-            if not row["enabled"]:
+            if not row["enabled"] or row.get("type") == "wildcard":
                 continue
             kind = row.get("type", "ip")
             net = destination(row["destination"]) if kind != "port" else None
@@ -381,21 +403,23 @@ class SplitTunnelRules:
             else:
                 ranges = ()
                 priority = (1, 0, 0, 0, 0)
+            if row["target"] == DIRECT:
+                priority = (-1, *priority)
             for family in ((net.version,) if net else (4, 6)):
                 key = (priority, row["ingress"], row["target"], family, row["scope"], peers,
                        kind, row.get("protocol", ""), ranges)
                 groups[key].append(net)
-        if not groups and not port_rows:
+        if not groups and not wildcards:
             return set(), {}, {}
 
         active, sets, chains = set(), {}, {}
         prerouting = ["ct direction reply return", "ct status dnat return",
                       "tcp dport 22 return", f"meta mark & {MASK:#x} != 0 return"]
-        forwarding, nat, classifiers = [], [], []
+        forwarding, nat, classifiers, direct, direct6 = [], [], [], [], []
         port_predicates = defaultdict(list)
         keep_bits = (~MASK & 0xffffffff)
         hard_guard = "meta l4proto { tcp, udp } th dport @hard_ports return"
-        if port_rows:
+        if tracking:
             ranges = merge_ranges((number, number) for number in hard_ports)
             sets["hard_ports"] = ("port", True, tuple(port_text(ranges).split(",")))
         for version in (4, 6):
@@ -404,42 +428,16 @@ class SplitTunnelRules:
             sets[f"protected_{version}"] = (version, True, values)
             prerouting.append(f"{protocol} daddr @protected_{version} return")
 
-        for (priority, ingress, target, version, scope, peers, kind, transport, ranges), networks in sorted(groups.items()):
-            if not interfaces.get(ingress, {}).get("up"):
-                continue
-            members = clients[ingress].values() if scope == "all" else (
-                clients[ingress].get(peer, []) for peer in peers
-            )
-            sources = {net.network_address for addresses in members for net in addresses
-                       if net.version == version and net.prefixlen == net.max_prefixlen}
-            if not sources:
-                continue
+        def setup_egress(target, version):
             protocol = "ip" if version == 4 else "ip6"
-            key = json.dumps([ingress, target, version, scope, peers, kind, transport, ranges, priority[1]],
-                             separators=(",", ":"))
-            token = hashlib.sha256(key.encode()).hexdigest()[:24]
-            sets[f"s_{token}"] = (version, False, tuple(map(str, sorted(sources))))
-            predicate = f'iifname "{ingress}" {protocol} saddr @s_{token}'
-            if kind != "port":
-                sets[f"d_{token}"] = (version, True, collapse(networks))
-                predicate += f" {protocol} daddr @d_{token}"
             slot = slots[target]
             chain = f"egress_{slot}_{version}"
-            pinned = kind != "ip"
-            if pinned:
-                sets[f"p_{token}"] = ("port", True, tuple(port_text(ranges).split(",")))
-                transports = "{" + ", ".join(port_protocols(transport)) + "}"
-                predicate += f" meta l4proto {transports} th dport @p_{token}"
-                port_predicates[target, version].append(predicate)
-                predicate += f" ct state new ct status & confirmed == 0 ct mark & {MASK:#x} == 0"
-            classifiers.append(f"{predicate} counter goto {chain + '_port' if pinned else chain}")
-
             if chain in chains:
-                continue
+                return
             chains[chain] = ("", [])
             info = interfaces.get(target)
             if not self.available_target(info, version):
-                continue
+                return
             active.add((target, version))
             allowed_set = f"allowed_{slot}_{version}"
             sets[allowed_set] = (version, True, tuple(map(str, info["reachable"][version])))
@@ -453,7 +451,88 @@ class SplitTunnelRules:
                               f"tcp option maxseg size set {mss}")
             nat.append(f"{match} counter masquerade")
 
-        if port_rows:
+
+        for (priority, ingress, target, version, scope, peers, kind, transport, ranges), networks in sorted(groups.items()):
+            if not interfaces.get(ingress, {}).get("up"):
+                continue
+            members = clients[ingress].values() if scope == "all" else (
+                clients[ingress].get(peer, []) for peer in peers
+            )
+            if target == DIRECT:
+                sources = source_networks(allowed, ingress, peers if scope == "selected" else None, version)
+            else:
+                addresses = {net.network_address for member in members for net in member
+                             if net.version == version and net.prefixlen == net.max_prefixlen}
+                sources = tuple(map(str, sorted(addresses)))
+            if not sources:
+                continue
+            protocol = "ip" if version == 4 else "ip6"
+            key = json.dumps([ingress, target, version, scope, peers, kind, transport, ranges, priority[1]],
+                             separators=(",", ":"))
+            token = hashlib.sha256(key.encode()).hexdigest()[:24]
+            sets[f"s_{token}"] = (version, target == DIRECT, sources)
+            predicate = f'iifname "{ingress}" {protocol} saddr @s_{token}'
+            if kind != "port":
+                sets[f"d_{token}"] = (version, True, collapse(networks))
+                predicate += f" {protocol} daddr @d_{token}"
+            pinned = kind != "ip"
+            if pinned:
+                sets[f"p_{token}"] = ("port", True, tuple(port_text(ranges).split(",")))
+                transports = "{" + ", ".join(port_protocols(transport)) + "}"
+                predicate += f" meta l4proto {transports} th dport @p_{token}"
+            if target == DIRECT:
+                direct.append(f"{predicate} counter return")
+                if version == 6:
+                    direct6.append(f"{predicate} return")
+                continue
+            setup_egress(target, version)
+            chain = f"egress_{slots[target]}_{version}"
+            if pinned:
+                port_predicates[target, version].append(predicate)
+                predicate += f" ct state new ct status & confirmed == 0 ct mark & {MASK:#x} == 0"
+            classifiers.append(f"{predicate} counter goto {chain + '_port' if pinned else chain}")
+
+        if wildcards:
+            prerouting.append(hard_guard)
+        prerouting.extend(direct)
+        wildcard_new, wildcard_restore = [], defaultdict(list)
+        block_v6 = []
+        if wildcards:
+            sets["wildcard_switch"] = ("nf_proto", False, ("ipv4", "ipv6"))
+            overlaps = overlaps_ids(rows)
+            for row in sorted(wildcards, key=lambda rule: rule["id"]):
+                ingress, target = row["ingress"], row["target"]
+                if row["id"] in overlaps or not interfaces.get(ingress, {}).get("up"):
+                    continue
+                state = self.wildcard.observe(target, network, endpoint_errors) if not assume_healthy else {
+                    "state": "unhealthy" if endpoint_errors or self.wildcard.prerequisite(target, network) else "healthy",
+                    "ipv6": "tunnel" if self.wildcard.candidates(interfaces, allowed, target, 6) else "block"}
+                if state["state"] != "healthy":
+                    continue
+                token = row["id"].replace("-", "")
+                gate = "meta nfproto @wildcard_switch"
+                if row.get("trialExpires"):
+                    trial = f"trial_{token}"
+                    sets[trial] = ("trial", False, (row["trialExpires"],))
+                    gate += f" meta nfproto @{trial}"
+                peer_list = row["peers"] if row["scope"] == "selected" else None
+                for version, protocol in ((4, "ip"), (6, "ip6")):
+                    sources = source_networks(allowed, ingress, peer_list, version)
+                    if not sources:
+                        continue
+                    source = f"ws_{version}_{token}"
+                    sets[source] = (version, True, sources)
+                    predicate = f'iifname "{ingress}" {protocol} saddr @{source} {gate}'
+                    if version == 6 and state["ipv6"] == "block":
+                        block_v6.append(f"{predicate} jump wildcard6_guard")
+                        continue
+                    setup_egress(target, version)
+                    wildcard_restore[target, version].append(predicate)
+                    chain = f"egress_{slots[target]}_{version}_wild"
+                    fresh = f"ct state new ct status & confirmed == 0 ct mark & {MASK:#x} == 0 ct label & {LABEL} == (0 & 1)"
+                    wildcard_new.append(f"{predicate} {fresh} counter goto {chain}")
+
+        if tracking:
             tuple_matches = {}
             for version, protocol in ((4, "ip"), (6, "ip6")):
                 name = f"fallback_{version}"
@@ -468,6 +547,8 @@ class SplitTunnelRules:
                 prerouting.append(f"{match} {refresh} return")
             prerouting.append(f"ct mark & {MASK:#x} == {MARK_PREFIX:#x} return")
             for target, slot in sorted(slots.items(), key=lambda item: item[1]):
+                if target == DIRECT:
+                    continue
                 bits = mark(slot)
                 for version in (4, 6):
                     protocol = "ip" if version == 4 else "ip6"
@@ -475,12 +556,24 @@ class SplitTunnelRules:
                     fallback = f"ct mark set ct mark & {keep_bits:#x} | {MARK_PREFIX:#x}"
                     rules = [hard_guard]
                     transport, refresh = tuple_matches[version]
+                    wild = f"egress_{slot}_{version}_wild"
+                    wild_rules = []
+                    for predicate in wildcard_restore[target, version]:
+                        wild_rules.append(f"{predicate} ct label set ct label | {LABEL}"
+                                          f" ct mark set ct mark & {keep_bits:#x} | {bits:#x}"
+                                          f" meta mark set meta mark | {bits:#x} return")
+                    wild_rules.extend([f"{transport} {refresh}", fallback])
+                    chains[wild] = ("", wild_rules)
+                    prerouting.append(f"meta nfproto ipv{version} ct mark & {MASK:#x} == {bits:#x}"
+                                      f" ct label & {LABEL} != (0 & 1) goto {wild}")
                     if (target, version) in port_predicates and (target, version) in active:
                         for predicate in port_predicates[target, version]:
                             rules.append(f"{predicate} {protocol} daddr @allowed_{slot}_{version}"
                                          f" ct mark set ct mark & {keep_bits:#x} | {bits:#x}"
                                          f" meta mark set meta mark | {bits:#x} return")
-                        # Restore replies after routing to avoid steering them out the tunnel again.
+                    if (target, version) in active and (
+                            (target, version) in port_predicates or wildcard_restore[target, version]):
+                        # Restore replies only after routing to avoid steering them out again.
                         forwarding.insert(0, f'ct direction reply iifname "{target}" meta nfproto ipv{version}'
                                           f" ct mark & {MASK:#x} == {bits:#x} meta mark & {MASK:#x} == 0"
                                           f" meta mark set meta mark | {bits:#x} return")
@@ -492,6 +585,17 @@ class SplitTunnelRules:
                     chains[chain] = ("", rules)
                     prerouting.append(f"meta nfproto ipv{version} ct mark & {MASK:#x} == {bits:#x} goto {chain}")
         prerouting.extend(classifiers)
+        prerouting.extend(wildcard_new)
+        if block_v6:
+            # Check all scoped IPv6 packets after routing, even old or fail-open flows.
+            # An actually routed specific rule or an explicit Direct rule still wins.
+            allowed = [f'meta mark & {MASK:#x} == {mark(slots[target]):#x} oifname "{target}" return'
+                       for target, family in sorted(active) if family == 6]
+            chains["wildcard6_guard"] = ("", [
+                "ct status dnat return", "ip6 daddr @protected_6 return", hard_guard,
+                *direct6, *allowed, "counter drop",
+            ])
+            forwarding[0:0] = block_v6
         chains.update({
             "prerouting": ("{ type filter hook prerouting priority -90; policy accept; }", prerouting),
             "forward": ("{ type filter hook forward priority -150; policy accept; }", forwarding),
@@ -524,10 +628,232 @@ class SplitTunnelRules:
         if inactive:
             connection.execute(self.targets.delete().where(self.targets.c.name.in_(inactive)))
 
+    def expire_trials(self):
+        trials = self.wildcard_trials
+        with self.engine.begin() as connection:
+            ids = connection.scalars(db.select(trials.c.rule_id).where(trials.c.expires <= int(time.time()))).all()
+            if ids:
+                connection.execute(self.rules.update().where(self.rules.c.id.in_(ids)).values(enabled=False))
+                connection.execute(trials.delete().where(trials.c.rule_id.in_(ids)))
+                logging.getLogger(__name__).warning("Expired wildcard safety trials: %s", ", ".join(ids))
+
     def reconcile(self):
-        with self.lock(), self.engine.begin() as connection:
-            self.apply(connection)
+        with self.lock():
+            try:
+                self.expire_trials()
+                with self.engine.begin() as connection:
+                    self.apply(connection)
+            except Exception:
+                self.cut_wildcard_gate()
+                raise
         self.error = None
+
+    def cut_wildcard_gate(self):
+        try:
+            live = run("nft", "-j", "-t", "list", "table", "inet", self.routing.table)
+            from .SplitTunnelRouting import nft_objects
+            if (any(item["name"] == self.routing.owner for item in nft_objects(live, "chain"))
+                    and any(item["name"] == "wildcard_switch" for item in nft_objects(live, "set"))):
+                run("nft", "flush", "set", "inet", self.routing.table, "wildcard_switch")
+                self.routing.table_handle = None
+        except RoutingError as error:
+            if "No such file or directory" not in str(error):
+                logging.getLogger(__name__).warning("Could not disarm the wildcard gate: %s", error)
+                return str(error)
+        return None
+
+    def disable_wildcards(self, reconcile=True):
+        with self.lock():
+            warning = self.cut_wildcard_gate()
+            with self.engine.begin() as connection:
+                change = connection.execute(self.rules.update().where(
+                    self.rules.c.destination == WILDCARD, self.rules.c.enabled.is_(True)).values(enabled=False))
+                connection.execute(self.wildcard_trials.delete())
+            result = {"disabled": change.rowcount}
+            if reconcile:
+                try:
+                    with self.engine.begin() as connection:
+                        self.apply(connection)
+                    warning = None
+                except (RuleError, RoutingError) as error:
+                    self.error = warning = str(error)
+            if warning:
+                result["warning"] = warning
+            return result
+
+    def confirm_wildcard(self, rule_id):
+        with self.lock():
+            self.expire_trials()
+            with self.routing_transaction() as connection:
+                row = self.get_rule(connection, rule_id) if isinstance(rule_id, str) else None
+                if not row or row["type"] != "wildcard" or not row["enabled"]:
+                    raise RuleError("This wildcard is disabled or its trial has expired.")
+                if not row["trialExpires"]:
+                    return
+                if self.wildcard.health.get(row["target"], {}).get("state") != "healthy":
+                    raise RuleError("Wait until the wildcard target is healthy before confirming.")
+                network = self.network_state((row["target"],))
+                interfaces, allowed, protected = network
+                _, errors = self.wildcard.protections(interfaces, protected)
+                if self.wildcard.prerequisite(row["target"], network) or errors or not interfaces.get(row["ingress"], {}).get("up"):
+                    raise RuleError("The wildcard is currently in fail-open. Check the target or endpoint warnings.")
+                peers = row["peers"] if row["scope"] == "selected" else None
+                if not source_networks(allowed, row["ingress"], peers):
+                    raise RuleError("The wildcard has no active IPv4 client sources to test.")
+                t = self.wildcard_trials
+                connection.execute(t.delete().where(t.c.rule_id == rule_id))
+
+    def disconnect_wildcard(self, rule_id):
+        if not which("conntrack"):
+            raise RuleError("Install conntrack-tools to disconnect client flows.")
+        with self.lock(), self.engine.connect() as connection:
+            row = self.get_rule(connection, rule_id) if isinstance(rule_id, str) else None
+            if not row or row["type"] != "wildcard":
+                raise RuleError("Choose a wildcard rule.")
+            _, allowed, _ = self.network_state((), protect=False)
+            selected = {(ingress, peer) for ingress, peer in allowed if ingress == row["ingress"]
+                        and (row["scope"] == "all" or peer in row["peers"])}
+            outside = [net for sender, nets in allowed.items() if sender not in selected for net in nets]
+            own_addresses = {ipaddress.ip_address(info["local"]) for link in ip_json("address", "show")
+                             for info in link.get("addr_info", [])}
+            safe = sorted({net.network_address for sender in selected for net in allowed[sender]
+                           if net.prefixlen == net.max_prefixlen and net.network_address not in own_addresses
+                           and not any(net.version == peer_net.version and net.overlaps(peer_net) for peer_net in outside)},
+                          key=lambda ip: (ip.version, int(ip)))
+        if not safe:
+            raise RuleError("There are no unambiguous individual client addresses to disconnect.")
+        errors = []
+        for address in safe:
+            try:
+                result = subprocess.run(["conntrack", "-D", "-f", f"ipv{address.version}", "--orig-src", str(address)],
+                                        capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                logging.getLogger(__name__).warning("Unable to disconnect wildcard client %s: %s", address, exc)
+                errors.append(str(address))
+                continue
+            if result.returncode and not re.search(r"\b0 flow entries", result.stderr + result.stdout):
+                errors.append(str(address))
+        return {"clients": len(safe), "failed": errors}
+
+    def wildcard_preview(self, data):
+        if not isinstance(data, dict) or data.keys() - (RULE_FIELDS | MATCH_FIELDS | {"id", "destination", "tag_id", "new_tag"}):
+            raise RuleError("Provide a wildcard draft.")
+        with self.lock(), self.engine.connect() as connection:
+            tx = connection.begin()
+            try:
+                network, values, matches = self.prepare_change(connection, "save", data)
+                if len(matches) != 1 or matches[0]["type"] != "wildcard" or not values["enabled"]:
+                    raise RuleError("Preview an enabled wildcard draft.")
+                self.reserve_slot(connection, values["target"], True)
+                ids = self.update_rows(connection, "save", data, values, matches)
+                if ids:
+                    connection.execute(self.wildcard_trials.insert(), [
+                        {"rule_id": rule_id, "expires": int(time.time()) + TRIAL_SECONDS} for rule_id in ids])
+                rows = self.rows(connection)
+                if overlaps_ids(rows):
+                    raise RuleError("Only one enabled wildcard may apply to each client on an interface.")
+                slots = {name: slot for slot, name in connection.execute(self.targets.select())}
+                active, sets, chains = self.desired(rows, slots, network, assume_healthy=True)
+                before, after = self.routing.routing_changes(slots, active)
+                batch = self.routing.firewall_batch(sets, chains)
+                if batch:
+                    run("nft", "-c", "-f", "-", input="\n".join(batch) + "\n")
+                interfaces, _, protected = network
+                _, endpoint_errors = self.wildcard.protections(interfaces, protected)
+                return {"before": before, "nft": "\n".join(batch), "after": after,
+                        "warnings": [*endpoint_errors, *self.wildcard.network_warnings(values["ingress"], values["target"])]}
+            finally:
+                tx.rollback()
+
+    def effective(self, data):
+        if not isinstance(data, dict) or data.keys() - {"ingress", "peer", "destination", "protocol", "port"}:
+            raise RuleError("Provide a client and a test destination.")
+        ingress, peer = data.get("ingress"), data.get("peer")
+        if not isinstance(ingress, str) or not isinstance(peer, str):
+            raise RuleError("Choose a client and interface.")
+        net = destination(data.get("destination"))
+        if net.prefixlen != net.max_prefixlen:
+            raise RuleError("Provide one destination IP.")
+        proto = data.get("protocol", "")
+        port = data.get("port", 0)
+        if proto not in ("", "tcp", "udp") or type(port) is not int or not 0 <= port <= 65535:
+            raise RuleError("Provide a valid protocol and port.")
+        with self.lock(), self.engine.connect() as connection:
+            slots = {name: slot for slot, name in connection.execute(self.targets.select())}
+            network = self.network_state(slots)
+            interfaces, allowed, protected = network
+            if peer not in interfaces.get(ingress, {}).get("peers", {}):
+                raise RuleError("Choose an existing client.")
+            rows = [row for row in self.rows(connection) if row["enabled"] and (
+                not row["trialExpires"] or row["trialExpires"] > time.time())]
+            wilds = [row for row in rows if row["type"] == "wildcard"]
+            hard = self.protected_ports() if wilds or any(row["type"] != "ip" for row in rows) else {22}
+            errors = []
+            if wilds:
+                protected, errors = self.wildcard.protections(interfaces, protected)
+            if overlapping(net, protected[net.version]) or (proto == "tcp" and port == 22) or (wilds and port in hard):
+                return {"path": "main", "reason": "Protected exception.", "rule": None}
+            if not interfaces[ingress]["up"] or not any(cidr.version == net.version for cidr in allowed.get((ingress, peer), ())):
+                return {"path": "main", "reason": "No active client source for this address family.", "rule": None}
+
+            def order(row):
+                kind = row["type"]
+                if kind == "wildcard":
+                    rank = (3,)
+                elif kind == "ip":
+                    rank = (1, 0, 0, 0, 0)
+                else:
+                    cidr = destination(row["destination"]) if kind == "ip-port" else None
+                    rank = port_priority(kind, cidr, row["peers"], parse_ports(row["ports"]), row["protocol"])
+                return ((*((-1,) if row["target"] == DIRECT else (0,)), *rank), row["target"],
+                        row["scope"], row["peers"], kind, row["protocol"], row["ports"], row["id"])
+
+            overlap = overlaps_ids(rows)
+            ipv6_guarded = net.version == 6 and not errors and any(
+                row["id"] not in overlap and row["ingress"] == ingress
+                and (row["scope"] == "all" or peer in row["peers"])
+                and self.wildcard.health.get(row["target"], {}).get("state") == "healthy"
+                and not self.wildcard.prerequisite(row["target"], network)
+                and not self.wildcard.candidates(interfaces, allowed, row["target"], 6)
+                for row in wilds)
+            for row in sorted(rows, key=order):
+                if row["ingress"] != ingress or row["scope"] == "selected" and peer not in row["peers"]:
+                    continue
+                kind, target = row["type"], row["target"]
+                if kind != "wildcard" and target != DIRECT and not any(
+                        cidr.version == net.version and cidr.prefixlen == cidr.max_prefixlen
+                        for cidr in allowed.get((ingress, peer), ())):
+                    continue
+                if kind in ("ip", "ip-port"):
+                    cidr = destination(row["destination"])
+                    if net.version != cidr.version or not net.subnet_of(cidr):
+                        continue
+                if kind in ("port", "ip-port"):
+                    try:
+                        validate_match(row, hard)
+                    except RuleError:
+                        continue
+                    if proto not in port_protocols(row["protocol"]) or not any(
+                            start <= port <= end for start, end in parse_ports(row["ports"])):
+                        continue
+                if target == DIRECT:
+                    return {"path": "main", "reason": "Direct rule.", "rule": row["id"]}
+                if kind == "wildcard":
+                    health = self.wildcard.health.get(target, {})
+                    if (row["id"] in overlap or errors or self.wildcard.prerequisite(target, network)
+                            or health.get("state") != "healthy"):
+                        return {"path": "main", "reason": "Wildcard fail-open or health checks pending.", "rule": row["id"]}
+                    if net.version == 6 and not self.wildcard.candidates(interfaces, allowed, target, 6):
+                        return {"path": "blocked", "reason": "Healthy wildcard target has no complete IPv6 route.", "rule": row["id"]}
+                routes = self.available_target(interfaces.get(target), net.version)
+                if routes and overlapping(net, routes):
+                    return {"path": target, "rule": row["id"], "mark": f"{mark(slots[target]):#x}",
+                            "table": TABLE_BASE + slots[target], "reason": "Winning rule for a new flow."}
+                if ipv6_guarded:
+                    return {"path": "blocked", "reason": "No specific IPv6 tunnel path and the wildcard blocks IPv6.",
+                            "rule": row["id"]}
+                return {"path": "main", "reason": "Winning rule has no available target route.", "rule": row["id"]}
+        return {"path": "main", "reason": "No matching rule.", "rule": None}
 
     def background(self):
         logger = logging.getLogger(__name__)
@@ -556,10 +882,27 @@ class SplitTunnelRules:
                     if net.prefixlen == net.max_prefixlen:
                         source_families[ingress, peer].add(net.version)
                         source_families[ingress, None].add(net.version)
-            hard_ports = self.protected_ports() if any(row["type"] != "ip" for row in rows) else set()
+            hard_ports = self.protected_ports() if any(row["type"] in ("port", "ip-port") for row in rows) else set()
             overlaps = conflicts(rows)
+            rows.sort(key=lambda row: row["type"] != "wildcard")
             for row in rows:
                 target = interfaces.get(row["target"])
+                row["conflicts"] = overlaps.get(row["id"], [])
+                if row["target"] == DIRECT:
+                    row.update(targetUp=True, mark=None, table=None)
+                    continue
+                if row["type"] == "wildcard":
+                    health = self.wildcard.health.get(row["target"], {})
+                    row.update(targetUp=bool(target and target["up"]),
+                               mark=f"{mark(slots[row['target']]):#x}", table=TABLE_BASE + slots[row["target"]],
+                               health=health.get("state", "checking") if row["enabled"] else "disabled",
+                               healthReason=health.get("reason", "") if row["enabled"] else "",
+                               lastHealthChange=health.get("lastChange"),
+                               ipv6="tunnel" if self.wildcard.candidates(interfaces, allowed, row["target"], 6) else "block",
+                               handshakeAge=health.get("handshakeAge"),
+                               recommendedMss=(target["mtu"] - 40) if target and target["mtu"] >= 68 else None,
+                               systemWarnings=self.wildcard.network_warnings(row["ingress"], row["target"]))
+                    continue
                 net = destination(row["destination"]) if row["type"] != "port" else None
                 families = (net.version,) if net else (4, 6)
                 row["targetUp"] = bool(target and target["up"])
@@ -568,7 +911,7 @@ class SplitTunnelRules:
                 row["conflicts"] = overlaps.get(row["id"], [])
                 row["mark"] = f"{mark(slots[row['target']]):#x}"
                 row["table"] = TABLE_BASE + slots[row["target"]]
-                if row["type"] != "ip":
+                if row["type"] in ("port", "ip-port"):
                     try:
                         validate_match({key: row[key] for key in MATCH_FIELDS}, hard_ports)
                     except RuleError as error:
@@ -594,28 +937,61 @@ class SplitTunnelRules:
                               "mtu": info.get("mtu", 0)}
                        for name, info in sorted(interfaces.items())}
             return {"rules": rows, "tags": self.get_tags(connection, rows, interfaces),
-                    "interfaces": options, "error": self.error}
+                    "interfaces": options, "error": self.error, "healthSettings": self.wildcard.thresholds(),
+                    "wildcardBackup": str((self.state_path / "before-first-wildcard.json").resolve())}
 
     def change(self, action, data):
         if not isinstance(data, dict):
             raise RuleError("Request body must be a JSON object.")
-        extra_fields = {"save": {"id", "destination", "tag_id", "new_tag"},
+        extra_fields = {"save": {"id", "destination", "tag_id", "new_tag", "safe_enable"},
                         "import": {"destinations", "matches", "tag_id", "new_tag"},
-                        "delete": {"id"}, "toggle": {"id", "enabled"}}
+                        "delete": {"id"}, "toggle": {"id", "enabled", "safe_enable"}}
         fields = extra_fields[action] | ((RULE_FIELDS | MATCH_FIELDS) if action in ("save", "import") else set())
-        if data.keys() - fields:
-            raise RuleError("Request contains unknown fields.")
+        if data.keys() - fields or ("safe_enable" in data and type(data["safe_enable"]) is not bool):
+            raise RuleError("Request contains unknown fields or an invalid safety confirmation.")
         with self.lock():
+            self.expire_trials()
             with self.engine.connect() as connection:
-                prepared = self.prepare_change(connection, action, data)
-            network, values, networks = prepared
+                network, values, matches = self.prepare_change(connection, action, data)
+                existing = self.get_rule(connection, data["id"]) if data.get("id") else None
+                other_rules = self.rows(connection) if matches and matches[0]["type"] == "wildcard" else []
+                tag_id = data.get("tag_id")
+                if other_rules and "new_tag" in data:
+                    tag_values = self.tag_values(data["new_tag"])
+                    tag_id = connection.scalar(db.select(self.tags.c.id).where(
+                        *(self.tags.c[key] == value for key, value in tag_values.items())))
+            wildcard = bool(matches and any(match["type"] == "wildcard" for match in matches))
+            if action == "toggle" and existing and existing["enabled"] == data["enabled"]:
+                return None
+            activating = wildcard and values["enabled"] and (not existing or not existing["enabled"])
+            if activating and data.get("safe_enable") is not True:
+                raise RuleError("Acknowledge the wildcard protection and 60-second trial before enabling.")
+            if activating:
+                same = lambda row: all(row[key] == value for key, value in values.items())
+                if not existing and ("new_tag" not in data or tag_id is not None) and any(
+                        row["type"] == "wildcard" and same(row) and row["tag_id"] == tag_id for row in other_rules):
+                    return None
+                candidate = {**values, "id": data.get("id", "draft"), "type": "wildcard"}
+                conflicts_found = overlaps_ids([row for row in other_rules if not existing or row["id"] != existing["id"]]
+                                              + [candidate])
+                if conflicts_found:
+                    raise RuleError("Only one enabled wildcard may apply to each client on an interface.")
             if values is not None:
-                # Persist the slot before touching the kernel so a restart can clean up
-                # a partially applied change even if the rules transaction rolls back.
+                # Reserve the slot before kernel changes so rollback can always find it.
                 with self.engine.begin() as connection:
-                    self.reserve_slot(connection, values["target"], any(match["type"] != "ip" for match in networks))
+                    self.reserve_slot(connection, values["target"], any(match["type"] != "ip" for match in matches))
+            deadline = None
+            ids = []
             with self.routing_transaction(network) as connection:
-                self.update_rows(connection, action, data, values, networks)
+                ids = self.update_rows(connection, action, data, values, matches)
+                if activating and ids:
+                    backup = self.state_path / "before-first-wildcard.json"
+                    if not backup.is_file():
+                        self.routing.snapshot(first_name=backup.name)
+                    deadline = int(time.time()) + TRIAL_SECONDS
+                    connection.execute(self.wildcard_trials.insert(), [
+                        {"rule_id": rule_id, "expires": deadline} for rule_id in ids])
+            return {"id": ids[0], "trialExpires": deadline} if deadline else None
 
     @contextmanager
     def routing_transaction(self, network=None):
@@ -623,6 +999,8 @@ class SplitTunnelRules:
         try:
             with self.engine.begin() as connection:
                 yield connection
+                if overlaps_ids(self.rows(connection)):
+                    raise RuleError("Only one enabled wildcard may apply to each client on an interface.")
                 applying = True
                 self.apply(connection, network)
         except Exception:
@@ -633,6 +1011,7 @@ class SplitTunnelRules:
                 except Exception as error:
                     self.error = str(error)
                     logging.getLogger(__name__).exception("Split tunnel rollback failed")
+                    self.cut_wildcard_gate()
             raise
         self.error = None
 
@@ -662,10 +1041,12 @@ class SplitTunnelRules:
                 raise RuleError("Rule does not exist.")
         if action == "delete":
             return None, None, None
+        if action == "save" and existing and existing["type"] == "wildcard" and existing["enabled"]:
+            raise RuleError("Disable the active wildcard before editing its match or scope.")
         if action == "toggle":
             if type(data.get("enabled")) is not bool:
                 raise RuleError("Provide a valid enabled status.")
-            if not data["enabled"]:
+            if not data["enabled"] or existing["enabled"]:
                 return None, None, None
             data = {**existing, "enabled": True}
         elif existing and existing["type"] != "ip" and "type" not in data:
@@ -702,12 +1083,29 @@ class SplitTunnelRules:
                      for line in lines]
         else:
             items = [data]
-        hard = self.protected_ports() if any(item.get("type", "ip") != "ip" for item in items) else ()
+        hard = self.protected_ports() if any(item.get("type", "ip") in ("port", "ip-port") for item in items) else ()
         matches = []
         for item in items:
-            match = validate_match(item, hard)
             address = item.get("destination")
-            if match["type"] == "port":
+            wildcard = address in ALIASES or item.get("type") == "wildcard"
+            if wildcard:
+                if (action == "import" or address not in ALIASES or item.get("type", "ip") not in ("ip", "wildcard")
+                        or values["target"] == DIRECT):
+                    raise RuleError("Create wildcard rules individually without a port match or Direct target.")
+                item = {**item, "type": "wildcard"}
+                if values["enabled"]:
+                    if action == "save" and existing and existing["enabled"]:
+                        raise RuleError("Disable the existing rule before converting it to a wildcard.")
+                    problem = self.wildcard.prerequisite(values["target"], network)
+                    if problem:
+                        raise RuleError(problem)
+                address = WILDCARD
+            elif values["target"] == DIRECT and item.get("type") == "port":
+                item = {**item, "confirm_ports": True}
+            match = validate_match(item, hard)
+            if match["type"] == "wildcard":
+                pass
+            elif match["type"] == "port":
                 if address not in (None, ""):
                     raise RuleError("A port-only rule cannot contain a destination.")
                 address = ""
@@ -723,7 +1121,7 @@ class SplitTunnelRules:
             if slot is None:
                 raise RuleError("All split-tunnel routing tables are in use.")
             connection.execute(self.targets.insert().values(slot=slot, name=target))
-        if reserve_mark:
+        if reserve_mark and target != DIRECT:
             table = self.port_reservations
             predicate = table.c.target == target
             previous = connection.scalar(db.select(table.c.boot_id).where(predicate))
@@ -737,6 +1135,9 @@ class SplitTunnelRules:
         predicate = self.rules.c.id == rule_id
         membership = self.tag_members.c.rule_id == rule_id
         ports = self.port_matches
+        trials = self.wildcard_trials
+        if rule_id is not None:
+            connection.execute(trials.delete().where(trials.c.rule_id == rule_id))
         if action == "delete":
             connection.execute(self.tag_members.delete().where(membership))
             connection.execute(ports.delete().where(ports.c.rule_id == rule_id))
@@ -758,7 +1159,7 @@ class SplitTunnelRules:
                 connection.execute(self.tag_members.delete().where(membership))
                 if tag_id is not None:
                     connection.execute(self.tag_members.insert().values(rule_id=rule_id, tag_id=tag_id))
-            return
+            return [rule_id]
 
         def identity(match):
             return tuple(match[key] for key in ("destination", "type", "protocol", "ports"))
@@ -771,7 +1172,18 @@ class SplitTunnelRules:
             if key in existing:
                 continue
             existing.add(key)
-            rule_id = str(uuid.uuid4())
+            if match["type"] == "wildcard":
+                # A dry run and its subsequent save project the same nftables identifiers.
+                choice = data.get("new_tag", tag_id)
+                seed = json.dumps([values, choice], sort_keys=True)
+                nonce = 0
+                while True:
+                    rule_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"wgdsplit-wildcard:{seed}:{nonce}"))
+                    if connection.scalar(db.select(self.rules.c.id).where(self.rules.c.id == rule_id)) is None:
+                        break
+                    nonce += 1
+            else:
+                rule_id = str(uuid.uuid4())
             new.append({"id": rule_id, "destination": match["destination"], **values})
             if match["type"] != "ip":
                 port_rows.append({"rule_id": rule_id, **{key: match[key] for key in MATCH_FIELDS}})
@@ -783,6 +1195,7 @@ class SplitTunnelRules:
                 connection.execute(self.tag_members.insert(), [
                     {"rule_id": row["id"], "tag_id": tag_id} for row in new
                 ])
+        return [row["id"] for row in new]
 
     def change_tag(self, action, data):
         if not isinstance(data, dict):
@@ -840,6 +1253,10 @@ class SplitTunnelRules:
             with self.routing_transaction(network) as connection:
                 connection.execute(self.rules.update().where(self.rules.c.id == db.bindparam("rule_id")),
                                    changes)
+                if operation == "enable" and not data["enabled"]:
+                    trials = self.wildcard_trials
+                    connection.execute(trials.delete().where(trials.c.rule_id.in_(
+                        [row["rule_id"] for row in changes])))
 
     def remove_tag_members(self, connection, group, delete_rules):
         # SQLite deployments may run with foreign key enforcement disabled.
@@ -847,6 +1264,7 @@ class SplitTunnelRules:
         connection.execute(self.tag_members.delete().where(group))
         for offset in range(0, len(ids), 400):
             batch = ids[offset:offset + 400]
+            connection.execute(self.wildcard_trials.delete().where(self.wildcard_trials.c.rule_id.in_(batch)))
             connection.execute(self.port_matches.delete().where(self.port_matches.c.rule_id.in_(batch)))
             connection.execute(self.rules.delete().where(self.rules.c.id.in_(batch)))
 
@@ -877,20 +1295,26 @@ class SplitTunnelRules:
     def prepare_tag_rule_changes(self, operation, data, rows):
         if operation == "enable" and not data["enabled"]:
             return [{"rule_id": row["id"], "enabled": False} for row in rows if row["enabled"]], None
+        if any(row["type"] == "wildcard" for row in rows):
+            if operation == "enable" and any(row["type"] == "wildcard" and not row["enabled"] for row in rows):
+                raise RuleError("Enable each wildcard individually to start its safety trial.")
+            if operation in ("scope", "target"):
+                raise RuleError("Edit wildcard scopes and targets individually.")
         if operation == "scope":
             scope, peers = data["scope"], data["peers_by_ingress"]
             expected = {row["ingress"] for row in rows} if scope == "selected" else set()
             if scope not in ("all", "selected") or not isinstance(peers, dict) or peers.keys() != expected:
                 raise RuleError("Select clients for every client interface in the tag.")
-        if operation == "target" and (not isinstance(data["target"], str) or not INTERFACE.fullmatch(data["target"])):
+        if operation == "target" and data["target"] != DIRECT and (
+                not isinstance(data["target"], str) or not INTERFACE.fullmatch(data["target"])):
             raise RuleError("Choose a valid target interface.")
         with self.engine.connect() as connection:
             slots = set(connection.scalars(db.select(self.targets.c.name)))
-        if operation == "target":
+        if operation == "target" and data["target"] != DIRECT:
             slots.add(data["target"])
         network = self.network_state(slots)
         interfaces, _, protected = network
-        if operation == "target" and data["target"] not in interfaces:
+        if operation == "target" and data["target"] != DIRECT and data["target"] not in interfaces:
             raise RuleError("Choose an existing WireGuard target interface.")
         changes = []
         hard = self.protected_ports() if any(row["type"] != "ip" for row in rows) else ()
@@ -915,5 +1339,5 @@ class SplitTunnelRules:
             names = dict(connection.execute(db.select(self.tags.c.id, self.tags.c.name)).all())
             rows = [{**row, "tag_name": names.get(row["tag_id"])} for row in self.rows(connection)
                     if tag_id is None or (row["tag_id"] or "untagged") == tag_id]
-        destinations = "".join(f"{net}\n" for net in dict.fromkeys(row["destination"] for row in rows if row["type"] == "ip"))
+        destinations = "".join(f"{net}\n" for net in dict.fromkeys(row["destination"] for row in rows if row["type"] == "ip" and row["target"] != DIRECT))
         return {"rules": rows, "destinations": destinations}

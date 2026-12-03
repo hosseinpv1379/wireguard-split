@@ -81,10 +81,10 @@ def validate_match(data, hard_ports=()):
     confirm = data.get("confirm_ports", False)
     if type(confirm) is not bool:
         raise RuleError("Provide a valid port safety confirmation.")
-    if kind == "ip":
+    if kind in ("ip", "wildcard"):
         if data.get("ports", "") != "" or data.get("protocol", "") != "" or confirm:
-            raise RuleError("Choose a port-based rule to set a protocol or ports.")
-        return dict(IP_MATCH)
+            raise RuleError("Choose a specific port-based rule to set a protocol or ports.")
+        return {**IP_MATCH, "type": kind}
     if kind not in ("port", "ip-port") or data.get("protocol") not in ("tcp", "udp", "both"):
         raise RuleError("Choose an IP and port rule or a port-only rule with TCP, UDP or both.")
     ranges = parse_ports(data.get("ports"))
@@ -111,9 +111,9 @@ def conflicts(rows):
         if not row["enabled"]:
             continue
         kind = row["type"]
-        network = ipaddress.ip_network(row["destination"]) if kind != "port" else None
-        ranges = parse_ports(row["ports"]) if kind != "ip" else ((1, 65535),)
-        protocols = set(port_protocols(row["protocol"])) if kind != "ip" else {"tcp", "udp"}
+        network = ipaddress.ip_network(row["destination"]) if kind not in ("port", "wildcard") else None
+        ranges = parse_ports(row["ports"]) if kind in ("port", "ip-port") else ((0, 65535),)
+        protocols = set(port_protocols(row["protocol"])) if kind in ("port", "ip-port") else {"tcp", "udp"}
         peers = set(row["peers"]) if row["scope"] == "selected" else None
         for family in ((network.version,) if network else (4, 6)):
             first = int(network.network_address) if network else 0

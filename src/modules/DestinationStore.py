@@ -376,10 +376,10 @@ class DestinationStore:
                 continue
             kind = row.get("type", "ip")
             networks = ((ipaddress.ip_network("0.0.0.0/0"), ipaddress.ip_network("::/0"))
-                        if kind == "port" else (destination(row["destination"]),))
+                        if kind in ("port", "wildcard") else (destination(row["destination"]),))
             peers = ("",) if row["scope"] == "all" else tuple(row["peers"])
-            protocols = ("",) if kind == "ip" else port_protocols(row["protocol"])
-            ports = () if kind == "ip" else parse_ports(row["ports"])
+            protocols = ("",) if kind in ("ip", "wildcard") else port_protocols(row["protocol"])
+            ports = () if kind in ("ip", "wildcard") else parse_ports(row["ports"])
             for net in networks:
                 for protocol in protocols:
                     grouped[row["ingress"], peers, net.version, protocol, ports].add(net)

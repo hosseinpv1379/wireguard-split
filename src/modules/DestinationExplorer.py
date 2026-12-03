@@ -186,9 +186,9 @@ class DestinationExplorer:
             batch = []
             for row in rows:
                 kind = row.get("type", "ip")
-                nets = (destination("0.0.0.0/0"), destination("::/0")) if kind == "port" else (destination(row["destination"]),)
-                protocols = ("",) if kind == "ip" else port_protocols(row["protocol"])
-                ports = ((0, 65535),) if kind == "ip" else parse_ports(row["ports"])
+                nets = (destination("0.0.0.0/0"), destination("::/0")) if kind in ("port", "wildcard") else (destination(row["destination"]),)
+                protocols = ("",) if kind in ("ip", "wildcard") else port_protocols(row["protocol"])
+                ports = ((0, 65535),) if kind in ("ip", "wildcard") else parse_ports(row["ports"])
                 for net in nets:
                     for peer in row["peers"] if row["scope"] == "selected" else [""]:
                         for protocol in protocols:
