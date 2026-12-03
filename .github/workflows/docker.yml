@@ -7,11 +7,6 @@ on:
       - main
     tags:
       - 'v*'
-    paths:
-      - '.dockerignore'
-      - '.github/workflows/docker.yml'
-      - 'src/**'
-      - 'docker/**'
 
 jobs:
   publish:
